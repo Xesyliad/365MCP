@@ -36,6 +36,7 @@ class AuditJob:
     active_seconds: int
     expires: float
     results: list[Collection] = field(default_factory=list)
+    result_targets: list[int] = field(default_factory=list)
     target_index: int = 0
     continuation: Cursor | None = None
     failures: list[dict] = field(default_factory=list)
@@ -141,6 +142,7 @@ class AuditJobs:
                         job.continuation = None
                     if result.evidence or not result.retryable:
                         job.results.append(result)
+                        job.result_targets.append(job.target_index)
                     if result.retryable:
                         if result.limitation == "request_deadline" and remaining <= 30:
                             job.state, job.reason = "paused", "job_deadline"

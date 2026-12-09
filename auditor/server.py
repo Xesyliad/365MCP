@@ -23,6 +23,8 @@ from auditor.assessment import (
 from auditor.config import CertificateToken, Tenant
 from auditor.correlation import correlate_device as correlate_device_evidence
 from auditor.graph import Graph
+from auditor.history import History
+from auditor.history import compare as compare_history
 from auditor.jobs import (
     MAX_JOB_PAGES,
     MAX_SLICE_PAGES,
@@ -31,6 +33,7 @@ from auditor.jobs import (
     JobProfile,
     JobTarget,
 )
+from auditor.planning import permission_manifest
 from auditor.references import (
     ObjectID,
     Reference,
@@ -141,7 +144,7 @@ class Access:
             self.active -= 1
 
 
-def create_app(tenant: Tenant, graph: Graph):
+def create_app(tenant: Tenant, graph: Graph, history: History | None = None):
     jobs = AuditJobs(graph, tenant.job_retention_seconds)
     host = f"{tenant.host}:{tenant.port}"
     mcp = FastMCP(
@@ -175,6 +178,8 @@ def create_app(tenant: Tenant, graph: Graph):
             "evidence_mode": "live",
             "schema_version": "2.0",
             "permission_status": "verified_by_collection",
+            "access_mode": "legacy_tenant",
+            "history_enabled": history is not None,
             "collection_limits": {
                 "objects_per_response": 50,
                 "upstream_pages_per_response": 6,
@@ -217,8 +222,11 @@ def create_app(tenant: Tenant, graph: Graph):
                 }
                 for domain, entry in REGISTRY.items()
             },
+            "implemented_workloads": sorted(
+                {entry.workload for entry in REGISTRY.values()}
+            ),
+            "access_mode": "legacy_tenant",
             "unimplemented_workloads": [
-                "Defender XDR",
                 "Exchange Online",
                 "Purview",
                 "SharePoint",
@@ -279,7 +287,7 @@ def create_app(tenant: Tenant, graph: Graph):
     async def get_configuration(
         tenant_id: UUID,
         domain: Domain,
-        object_id: ObjectID | None = None,
+        object_id: Annotated[str, Field(min_length=1, max_length=512)] | None = None,
         limit: Limit = 25,
         parent_id: ObjectID | None = None,
         continuation: Continuation | None = None,
@@ -379,20 +387,23 @@ def create_app(tenant: Tenant, graph: Graph):
     @mcp.tool()
     async def probe_permissions(
         tenant_id: UUID,
-        domains: Annotated[list[Domain], Field(min_length=1, max_length=4)],
+        domains: Annotated[list[Domain], Field(min_length=1, max_length=4)]
+        | None = None,
+        targets: Annotated[list[JobTarget], Field(min_length=1, max_length=4)]
+        | None = None,
     ) -> dict[str, JsonValue]:
         """Verify provider access with bounded list calls and return only access metadata."""
         authorize(tenant_id)
-        if any(
-            REGISTRY[domain].mode != "list"
-            or "{parent}" in REGISTRY[domain].path
-            or REGISTRY[domain].parent_filter
-            or domain is Domain.HUNTING_SENSORS
-            for domain in domains
-        ):
-            raise ValueError("Permission probes require untargeted list collectors")
+        if (domains is None) == (targets is None):
+            raise ValueError("Provide domains or targeted probes")
+        probes = targets or [
+            JobTarget(domain=domain) for domain in dict.fromkeys(domains or [])
+        ]
         results = await asyncio.gather(
-            *(collect(tenant_id, domain, 1, None) for domain in dict.fromkeys(domains))
+            *(
+                collect(tenant_id, probe.domain, 1, probe.object_id, probe.parent_id)
+                for probe in probes
+            )
         )
         return {
             "tenant_id": str(tenant_id),
@@ -412,6 +423,7 @@ def create_app(tenant: Tenant, graph: Graph):
                             "projection_truncated",
                             "page_limit",
                             "output_size_limit",
+                            "hunting_result_limit",
                         )
                         else result.limitation or result.evidence_state
                     ),
@@ -485,6 +497,78 @@ def create_app(tenant: Tenant, graph: Graph):
                 for result in job.results[-MAX_SLICE_PAGES:]
             ],
         }
+
+    @mcp.tool()
+    async def plan_audit(
+        tenant_id: UUID,
+        domains: Annotated[list[Domain], Field(min_length=1, max_length=32)],
+    ) -> dict[str, JsonValue]:
+        """Resolve the read-only application permission manifest for selected collectors."""
+        authorize(tenant_id)
+        return await permission_manifest(graph, tenant_id, domains)
+
+    @mcp.tool()
+    async def audit_history(
+        tenant_id: UUID,
+        action: Literal["seal", "list", "metadata", "page", "compare", "delete"],
+        snapshot_id: UUID | None = None,
+        job_id: UUID | None = None,
+        other_snapshot_id: UUID | None = None,
+        page_index: Annotated[int, Field(ge=0, lt=MAX_JOB_PAGES)] | None = None,
+    ) -> dict[str, JsonValue]:
+        """Seal, compare, retrieve or delete tenant-scoped encrypted job snapshots."""
+        authorize(tenant_id)
+        if history is None:
+            raise ValueError("Historical evidence storage is not configured")
+        if action == "list":
+            return {"snapshot_ids": await asyncio.to_thread(history.list, tenant_id)}
+        if action == "seal":
+            if job_id is None:
+                raise ValueError("A completed job ID is required")
+            job = jobs.get(tenant_id, job_id)
+            await asyncio.to_thread(history.seal, tenant_id, job_id, job)
+            return {"snapshot_id": str(job_id), "freshness": "historical"}
+        if snapshot_id is None:
+            raise ValueError("A snapshot ID is required")
+        if action == "delete":
+            await asyncio.to_thread(history.delete, tenant_id, snapshot_id)
+            LOG.info(
+                "historical_snapshot_delete tenant=%s snapshot=%s",
+                tenant_id,
+                snapshot_id,
+            )
+            return {"snapshot_id": str(snapshot_id), "delete_requested": True}
+        snapshot = await asyncio.to_thread(history.load, tenant_id, snapshot_id)
+        LOG.info(
+            "historical_snapshot_access tenant=%s snapshot=%s action=%s",
+            tenant_id,
+            snapshot_id,
+            action,
+        )
+        if action == "compare":
+            if other_snapshot_id is None:
+                raise ValueError("A second snapshot ID is required")
+            other = await asyncio.to_thread(history.load, tenant_id, other_snapshot_id)
+            LOG.info(
+                "historical_snapshot_access tenant=%s snapshot=%s action=compare",
+                tenant_id,
+                other_snapshot_id,
+            )
+            return {
+                "snapshot_id": str(snapshot_id),
+                "other_snapshot_id": str(other_snapshot_id),
+                "targets": compare_history(snapshot, other),
+            }
+        pages = snapshot.pop("pages")
+        if action == "page":
+            if page_index is None or page_index >= len(pages):
+                raise ValueError("Snapshot page is not available")
+            return {
+                "snapshot_id": str(snapshot_id),
+                "page_index": page_index,
+                "page": pages[page_index],
+            }
+        return snapshot | {"evidence_pages": len(pages)}
 
     @mcp.tool()
     async def evaluate_control(
@@ -585,10 +669,20 @@ def from_files():
     try:
         tenant = Tenant.model_validate_json((root / "tenant.json").read_bytes())
         token = CertificateToken(tenant, root / "entra.key", root / "entra.crt")
+        evidence_root = Path("/run/auditor-history")
+        history = (
+            History(
+                evidence_root,
+                (root / "snapshot.key").read_bytes(),
+                tenant.snapshot_retention_days,
+            )
+            if evidence_root.is_dir()
+            else None
+        )
     except (OSError, ValueError):
         raise RuntimeError(
             "Invalid or missing tenant deployment configuration"
         ) from None
     return create_app(
-        tenant, Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT))
+        tenant, Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT)), history
     )

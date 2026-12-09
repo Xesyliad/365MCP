@@ -1,0 +1,8 @@
+services:
+  auditor:
+    volumes:
+      - type: bind
+        source: ${HISTORY_DIR:?Set HISTORY_DIR to a private evidence directory}
+        target: /run/auditor-history
+        bind:
+          create_host_path: false

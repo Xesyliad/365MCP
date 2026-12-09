@@ -82,6 +82,8 @@ class Domain(StrEnum):
     HUNTING_SENSORS = "defender.hunting_sensor_presence"
     INCIDENTS = "defender.incidents"
     ALERTS = "defender.alerts"
+    SECURE_SCORE_DETAIL = "secure_score.detail"
+    ANTIVIRUS_HEALTH = "defender.antivirus_health"
     SECURE_SCORES = "secure_score.history"
     SECURE_SCORE_PROFILES = "secure_score.control_profiles"
     CONFIG_SETTING_STATUS = "intune.configuration_setting_status"
@@ -258,6 +260,24 @@ REGISTRY = {
         top=10,
         recent_days=7,
         limitation="Requires applicable Defender workload entitlement. Raw alert artefacts are excluded.",
+    ),
+    Domain.ANTIVIRUS_HEALTH: endpoint(
+        "deviceavinfo",
+        "Machine.Read.All",
+        "machineId osPlatform osVersion avMode avSignatureVersion avEngineVersion avPlatformVersion "
+        "lastSeenTime quickScanResult quickScanTime fullScanResult fullScanTime "
+        "avIsSignatureUpToDate avIsEngineUpToDate avIsPlatformUpToDate",
+        "antivirus_health_reported",
+    ),
+    Domain.SECURE_SCORE_DETAIL: entra(
+        "security/secureScores/{object}",
+        "SecurityEvents.Read.All",
+        "createdDateTime currentScore maxScore enabledServices controlScores",
+        mode="object",
+        object_requires_uuid=False,
+        workload_name="Microsoft Secure Score",
+        evidence_category="provider_score",
+        limitation="Use the exact score identifier from the history collector.",
     ),
     Domain.SECURE_SCORES: entra(
         "security/secureScores",

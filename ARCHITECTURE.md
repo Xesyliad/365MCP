@@ -29,3 +29,7 @@ Explicit collector targets drive in-memory jobs using the same Graph reader and 
 The collector registry binds each source to a fixed provider host and OAuth audience. Graph and Defender for Endpoint use distinct resource-scoped token acquisition tasks, while the tenant's confidential client retains its audience-scoped MSAL cache. The reader validates continuation origin and resource path and applies a separate Endpoint request pool. A fixed read-only Graph hunting POST shares the bounded reader with a one-request hunting pool. Other collection operations use GET.
 
 Jobs now retain their own scoped cursor through job expiry. Page and time slice exhaustion pauses work and preserves the completed target index. The deployment remains read-only and memory-only. Data-at-rest snapshots and restart recovery need a separate storage design.
+
+## Phase 4.5 migration boundary
+
+Long-term operation requires tenant-agnostic, interactive, disposable audit access as defined in [ADR 0003](docs/adr/0003-ephemeral-audits.md). The existing process remains explicitly in legacy tenant mode during migration. It supports read-only permission planning and opt-in encrypted history. The privileged broker, interactive callback, temporary certificate lifecycle and cleanup verification are pending. No existing credentials are inherited into an ephemeral session.

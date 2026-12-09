@@ -61,3 +61,11 @@ Use the [external acceptance prompt](acceptance-phase3.md) to verify these colle
 | Access diagnostics | Read-only list probes distinguish successful access and available failure codes. | Token claim inspection, independent differentiation of missing consent and licensing, regional Defender endpoints and sovereign clouds. |
 
 See the [external Phase 4 acceptance prompt](acceptance-phase4.md).
+
+## Phase 4.5 increment
+
+- Defender software inventory accepts opaque printable provider identifiers. Defender Antivirus health uses its dedicated endpoint. Secure Score detail accepts the service's composite score IDs and projects up to 500 nested control scores within a byte ceiling. Oversized control properties remain explicitly incomplete.
+- Discovery derives implemented workload names from registered collectors. Permission probes can invoke the existing fixed hunting template, supported singleton endpoints and named targeted endpoints, and return access metadata.
+- Permission planning deduplicates selected collector roles by API resource and resolves enabled application-role IDs. It works in the existing authenticated tenant deployment and performs no provisioning.
+- Encrypted historical snapshots of completed jobs are opt-in. Comparison conservatively reports observable differences for equivalent complete projections. Incomplete scopes report unavailable comparison. This is a legacy migration increment.
+- Tenant-agnostic operation, interactive administrator sign-in, the provisioning broker, session enforcement, 24-hour certificate issuance, automated cleanup and temporary-app reporting remain outstanding. Modern Intune per-setting deployment remains an evidence gap.

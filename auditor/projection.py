@@ -109,7 +109,7 @@ for key in (
     NESTED_FIELDS[key] = "usersAndGroups applications"
 
 
-def project(item, fields, truncated, redacted, path=()):
+def project(item, fields, truncated, redacted, path=(), control_limit=100):
     parent = path[-1] if path else ""
     result = {}
     for key in fields.split():
@@ -142,7 +142,7 @@ def project(item, fields, truncated, redacted, path=()):
             continue
         field_truncations = set()
         result[key] = bounded(
-            item[key], nested, field_truncations, redacted, (*path, key)
+            item[key], nested, field_truncations, redacted, (*path, key), control_limit
         )
         if field_truncations:
             truncated.update(field_truncations)
@@ -150,7 +150,7 @@ def project(item, fields, truncated, redacted, path=()):
     return result
 
 
-def bounded(value, fields, truncated, redacted, path):
+def bounded(value, fields, truncated, redacted, path, control_limit):
     key = path[-1]
     if isinstance(value, dict):
         if not fields or len(path) >= 24:
@@ -162,15 +162,16 @@ def bounded(value, fields, truncated, redacted, path):
                 name not in allowed and data is not None for name, data in value.items()
             ):
                 truncated.add(key)
-        return project(value, fields, truncated, redacted, path)
+        return project(value, fields, truncated, redacted, path, control_limit)
     if isinstance(value, list):
-        if len(value) > MAX_VALUES or any(
-            isinstance(element, list) for element in value[:MAX_VALUES]
+        limit = control_limit if key == "controlScores" else MAX_VALUES
+        if len(value) > limit or any(
+            isinstance(element, list) for element in value[:limit]
         ):
             truncated.add(key)
         return [
-            bounded(element, fields, truncated, redacted, path)
-            for element in value[:MAX_VALUES]
+            bounded(element, fields, truncated, redacted, path, control_limit)
+            for element in value[:limit]
             if not isinstance(element, list)
         ]
     if isinstance(value, str):
@@ -191,7 +192,13 @@ def configured(domain, item, fields, *, redacted=None):
     truncated = set()
     if redacted is None:
         redacted = set()
-    result = project(item, fields, truncated, redacted)
+    result = project(
+        item,
+        fields,
+        truncated,
+        redacted,
+        control_limit=500 if domain is Domain.SECURE_SCORE_DETAIL else MAX_VALUES,
+    )
     if domain is Domain.CONDITIONAL_ACCESS:
         grants = result.get("grantControls")
         if isinstance(grants, dict) and isinstance(grants.get("builtInControls"), list):

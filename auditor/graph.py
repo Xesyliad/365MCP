@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Literal
+from urllib.parse import quote
 from uuid import UUID
 
 import httpx
@@ -324,6 +325,7 @@ class Graph:
         continuation: str | Cursor | None = None,
         match_field: Literal["appId", "templateId"] | None = None,
         app_role_ids: tuple[str, ...] = (),
+        app_role_names: tuple[str, ...] = (),
         delegated_scope_ids: tuple[str, ...] = (),
         delegated_scope_names: tuple[str, ...] = (),
         summary: bool = False,
@@ -347,11 +349,11 @@ class Graph:
         if collector.parent_filter and correlation(parent_id) is None:
             raise ValueError("This collector requires a parent UUID")
         if collector.mode == "object":
-            if not lookup or not re.fullmatch(IDENTIFIER, lookup):
+            if not lookup or not valid_record_id(domain, lookup):
                 raise ValueError("This collector requires an object ID")
             if collector.object_requires_uuid and correlation(lookup) is None:
                 raise ValueError("This collector requires an object UUID")
-            path = path.replace("{object}", lookup)
+            path = path.replace("{object}", quote(lookup, safe=""))
         query = {}
         if collector.top:
             query["$top"] = str(collector.top)
@@ -385,7 +387,12 @@ class Graph:
         targeted_permissions = domain in (
             Domain.RESOURCE_PRINCIPAL,
             Domain.RESOURCE_BY_APP,
-        ) and bool(app_role_ids or delegated_scope_ids or delegated_scope_names)
+        ) and bool(
+            app_role_ids
+            or app_role_names
+            or delegated_scope_ids
+            or delegated_scope_names
+        )
         if domain in (Domain.SERVICE_PRINCIPALS, Domain.APPLICATIONS):
             query["$top"] = "100" if summary else "10"
         result = Collection(
@@ -422,6 +429,7 @@ class Graph:
             parent_id,
             match_field,
             app_role_ids,
+            app_role_names,
             delegated_scope_ids,
             delegated_scope_names,
             summary,
@@ -556,9 +564,7 @@ class Graph:
                                 identifier = lookup
                             if not identifier and collector.mode == "singleton":
                                 identifier = domain.value
-                            if not isinstance(identifier, str) or not re.fullmatch(
-                                IDENTIFIER, identifier
-                            ):
+                            if not valid_record_id(domain, identifier):
                                 raise GraphFailure("invalid_object_id")
                             key = item.get(match_field) if match_field else identifier
                             if domain is Domain.RESOURCE_BY_APP:
@@ -580,7 +586,7 @@ class Graph:
                             if targeted_permissions:
                                 item = item.copy()
                                 for field, definition_ids, names in (
-                                    ("appRoles", app_role_ids, ()),
+                                    ("appRoles", app_role_ids, app_role_names),
                                     (
                                         "oauth2PermissionScopes",
                                         delegated_scope_ids,
@@ -611,7 +617,8 @@ class Graph:
                             )
                             remaining = (
                                 60_000
-                                if domain is Domain.CATALOG_SETTING
+                                if domain
+                                in (Domain.CATALOG_SETTING, Domain.SECURE_SCORE_DETAIL)
                                 else MAX_FIELDS_BYTES
                             )
                             for field in sorted(
@@ -772,6 +779,19 @@ def retry_delay(value: str) -> float | None:
         return max(0, (retry_at - datetime.now(UTC)).total_seconds())
     except (ValueError, TypeError, OverflowError):
         return None
+
+
+def valid_record_id(domain: Domain, identifier: object) -> bool:
+    if not isinstance(identifier, str):
+        return False
+    if domain is Domain.SOFTWARE:
+        # Opaque provider ID, used only as evidence and for local equality.
+        return 0 < len(identifier) <= 512 and all(
+            char.isprintable() for char in identifier
+        )
+    if domain in (Domain.SECURE_SCORES, Domain.SECURE_SCORE_DETAIL):
+        return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_ .-]{0,255}", identifier))
+    return bool(re.fullmatch(IDENTIFIER, identifier))
 
 
 def identifiers_match(key: object, lookup: str) -> bool:

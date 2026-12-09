@@ -18,6 +18,7 @@ class Tenant(BaseModel):
     host: str = Field(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
     port: int = Field(strict=True, ge=1024, le=65535)
     bearer: SecretStr
+    snapshot_retention_days: int = Field(default=30, ge=1, le=365)
     job_retention_seconds: int = Field(default=600, ge=60, le=3600)
 
     @field_validator("bearer")

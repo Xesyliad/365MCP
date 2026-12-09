@@ -52,3 +52,13 @@ Preserve the existing environment file and tenant credential directory. Before u
 ## Phase 4 upgrade
 
 Retain and tag the running image for rollback before recreating the existing tenant service using its existing Compose project and environment file. The existing tenant JSON and credential files are accepted. The optional `job_retention_seconds` setting controls in-memory evidence and checkpoint retention. Restart and rollback expire existing work. The Defender permissions are optional by domain and require administrator consent under the exact API resource in the [permission matrix](permissions.md). Verify access and feature availability through the [Phase 4 external acceptance prompt](acceptance-phase4.md).
+
+## Phase 4.5 history and migration
+
+Upgrade the existing Compose tenant using its original credential mount, project name and environment file. It reports legacy access mode. Prior to recreation, tag the currently deployed image for rollback. This increment does not create, delete or retire any Entra application.
+
+History is opt-in. A platform administrator provisions a dedicated private host evidence directory writable by container UID/GID 65532 and a separate 32-byte AES key file named `snapshot.key` readable by the container under the existing read-only tenant mount. Start the service with both `-f compose.yaml -f compose.history.yaml` and set `HISTORY_DIR` in the protected environment file. Validate the combined configuration first. The tenant JSON optionally sets `snapshot_retention_days` between 1 and 365, default 30. The storage ceiling is 16 snapshots and 64 MiB per tenant. Expiry is enforced lazily on history operations. A snapshot can be exported through bounded MCP pages or deleted through the history tool.
+
+Back up ciphertext separately from the key. Restore into a private offline directory and verify with the original key and tenant partition before returning it to service. Snapshot files are immutable after sealing. Backup retention and key custody are infrastructure responsibilities. Recreating the service does not remove the external snapshot volume. A rollback to the pre-Phase-4.5 image disables historical access.
+
+Keep the existing application until an explicitly authorised test tenant has independently validated the future provisioning and cleanup workflow. Retire the legacy application only as a separately authorised Entra administrative operation. [External acceptance prompt](acceptance-phase45.md)
