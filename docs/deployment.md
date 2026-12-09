@@ -48,3 +48,7 @@ Confirm authentication and compatibility first with an existing Conditional Acce
 ## Phase 3 upgrade and rollback
 
 Preserve the existing environment file and tenant credential directory. Before upgrading, capture the running image ID and give it a local rollback tag. Build and start the new version with the existing Compose project and environment file. Check external connectivity and read-only evidence using the [Phase 3 acceptance prompt](acceptance-phase3.md). If rollback is required, stop the replacement service, retag the saved image to the Compose service image name, and run the original Compose invocation with `up -d --no-build`. Upgrades and rollback clear all in-memory jobs and continuations. The managed-device collector requires the optional administrator-approved grants documented in the permission matrix.
+
+## Phase 4 upgrade
+
+Retain and tag the running image for rollback before recreating the existing tenant service using its existing Compose project and environment file. The existing tenant JSON and credential files are accepted. The optional `job_retention_seconds` setting controls in-memory evidence and checkpoint retention. Restart and rollback expire existing work. The Defender permissions are optional by domain and require administrator consent under the exact API resource in the [permission matrix](permissions.md). Verify access and feature availability through the [Phase 4 external acceptance prompt](acceptance-phase4.md).

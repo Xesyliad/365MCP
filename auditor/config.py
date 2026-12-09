@@ -8,6 +8,8 @@ import msal
 import requests
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from auditor.registry import Provider
+
 
 class Tenant(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -16,6 +18,7 @@ class Tenant(BaseModel):
     host: str = Field(pattern=r"^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$")
     port: int = Field(strict=True, ge=1024, le=65535)
     bearer: SecretStr
+    job_retention_seconds: int = Field(default=600, ge=60, le=3600)
 
     @field_validator("bearer")
     @classmethod
@@ -61,11 +64,11 @@ class CertificateToken:
         self.app = None
         self.lock = Lock()
 
-    def __call__(self) -> str:
+    def __call__(self, provider: Provider = Provider.GRAPH) -> str:
         with self.lock:
-            return self.acquire()
+            return self.acquire(provider)
 
-    def acquire(self) -> str:
+    def acquire(self, provider: Provider = Provider.GRAPH) -> str:
         if self.app is None:
             self.app = msal.ConfidentialClientApplication(
                 str(self.tenant.client_id),
@@ -76,6 +79,6 @@ class CertificateToken:
                 http_client=DirectSession(),
             )
         result = self.app.acquire_token_for_client(
-            scopes=["https://graph.microsoft.com/.default"]
+            scopes=[f"{provider.audience}/.default"]
         )
         return result["access_token"]

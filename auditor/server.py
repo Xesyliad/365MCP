@@ -21,8 +21,16 @@ from auditor.assessment import (
     assess_observation,
 )
 from auditor.config import CertificateToken, Tenant
+from auditor.correlation import correlate_device as correlate_device_evidence
 from auditor.graph import Graph
-from auditor.jobs import AuditJobs, JobProfile, JobTarget
+from auditor.jobs import (
+    MAX_JOB_PAGES,
+    MAX_SLICE_PAGES,
+    MAX_TARGETS,
+    AuditJobs,
+    JobProfile,
+    JobTarget,
+)
 from auditor.references import (
     ObjectID,
     Reference,
@@ -31,7 +39,7 @@ from auditor.references import (
     resolve,
     static_references,
 )
-from auditor.registry import REGISTRY, Domain
+from auditor.registry import REGISTRY, Domain, Provider
 
 LOG = logging.getLogger("uvicorn.error")
 Continuation = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{32}$")]
@@ -134,7 +142,7 @@ class Access:
 
 
 def create_app(tenant: Tenant, graph: Graph):
-    jobs = AuditJobs(graph)
+    jobs = AuditJobs(graph, tenant.job_retention_seconds)
     host = f"{tenant.host}:{tenant.port}"
     mcp = FastMCP(
         "365MCP",
@@ -196,6 +204,8 @@ def create_app(tenant: Tenant, graph: Graph):
                     "permission": entry.permission,
                     "source": entry.path,
                     "api_version": entry.version,
+                    "provider": entry.provider,
+                    "token_audience": entry.provider.audience,
                     "coverage": "configured_policy_projection"
                     if entry.evidence_category == "configured"
                     else entry.evidence_category,
@@ -359,16 +369,69 @@ def create_app(tenant: Tenant, graph: Graph):
         return await inspect_user_targets(graph, tenant_id, policy, user_id)
 
     @mcp.tool()
+    async def correlate_device(
+        tenant_id: UUID, device_id: UUID
+    ) -> dict[str, JsonValue]:
+        """Compare bounded Entra, Intune and Defender inventories by Entra device ID."""
+        authorize(tenant_id)
+        return await correlate_device_evidence(graph, tenant_id, device_id)
+
+    @mcp.tool()
+    async def probe_permissions(
+        tenant_id: UUID,
+        domains: Annotated[list[Domain], Field(min_length=1, max_length=4)],
+    ) -> dict[str, JsonValue]:
+        """Verify provider access with bounded list calls and return only access metadata."""
+        authorize(tenant_id)
+        if any(
+            REGISTRY[domain].mode != "list"
+            or "{parent}" in REGISTRY[domain].path
+            or REGISTRY[domain].parent_filter
+            or domain is Domain.HUNTING_SENSORS
+            for domain in domains
+        ):
+            raise ValueError("Permission probes require untargeted list collectors")
+        results = await asyncio.gather(
+            *(collect(tenant_id, domain, 1, None) for domain in dict.fromkeys(domains))
+        )
+        return {
+            "tenant_id": str(tenant_id),
+            "checks": [
+                {
+                    "domain": result.domain,
+                    "permission": result.required_permission,
+                    "provider": result.provider,
+                    "token_audience": result.provider.audience,
+                    "access": (
+                        "verified_by_collection"
+                        if result.pages_read
+                        and result.limitation
+                        in (
+                            None,
+                            "result_limit",
+                            "projection_truncated",
+                            "page_limit",
+                            "output_size_limit",
+                        )
+                        else result.limitation or result.evidence_state
+                    ),
+                    "retryable": result.retryable,
+                }
+                for result in results
+            ],
+        }
+
+    @mcp.tool()
     async def audit_job(
         tenant_id: UUID,
         action: Literal["start", "progress", "page", "resume", "cancel"],
         job_id: UUID | None = None,
-        targets: Annotated[list[JobTarget], Field(min_length=1, max_length=12)]
+        targets: Annotated[list[JobTarget], Field(min_length=1, max_length=MAX_TARGETS)]
         | None = None,
         profile: JobProfile = "security_configuration",
-        page_budget: Annotated[int, Field(ge=1, le=24)] = 12,
+        page_budget: Annotated[int, Field(ge=1, le=MAX_SLICE_PAGES)] = 12,
         active_seconds: Annotated[int, Field(ge=1, le=90)] = 60,
-        page_index: Annotated[int, Field(ge=0, le=23)] | None = None,
+        page_index: Annotated[int, Field(ge=0, lt=MAX_JOB_PAGES)] | None = None,
     ) -> dict[str, JsonValue]:
         """Start or manage a bounded in-memory collection job for explicit targets."""
         authorize(tenant_id)
@@ -404,6 +467,12 @@ def create_app(tenant: Tenant, graph: Graph):
             "evidence_pages": len(job.results),
             "retry_after_seconds": max(0, job.resume_after - time.monotonic()),
             "expires_in_seconds": max(0, job.expires - time.monotonic()),
+            "resumable": job.state in ("paused", "cancelled"),
+            "outstanding_targets": [
+                target.model_dump(mode="json")
+                for target in job.targets[job.target_index :]
+            ],
+            "failures": job.failures,
             "coverage": [
                 {
                     "domain": result.domain,
@@ -413,7 +482,7 @@ def create_app(tenant: Tenant, graph: Graph):
                     "inventory_complete": result.inventory_complete,
                     "projected_properties_complete": result.projected_properties_complete,
                 }
-                for result in job.results
+                for result in job.results[-MAX_SLICE_PAGES:]
             ],
         }
 
@@ -520,4 +589,6 @@ def from_files():
         raise RuntimeError(
             "Invalid or missing tenant deployment configuration"
         ) from None
-    return create_app(tenant, Graph(token))
+    return create_app(
+        tenant, Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT))
+    )

@@ -23,3 +23,9 @@ The legacy per-user MFA setting uses an isolated Microsoft Graph beta reader wit
 Collections separately report traversal of a scoped inventory and completeness of the requested property projection. Cursors track emitted source IDs and upstream page URLs across responses within bounded storage. Graph access shares process-level request concurrency and a separate Intune limit. Transient failures retain partial results and an opaque resume cursor. Targeted permission lookups keep a small process-local resource cache keyed by tenant and resource route. Its records preserve original request provenance and expire after five minutes.
 
 Explicit collector targets drive in-memory jobs using the same Graph reader and projections as individual calls. Four jobs can be retained in a tenant process, each with a maximum of 24 evidence pages. One job executes at a time. Jobs expire after ten minutes. Container restart clears jobs, cursors and permission caches. Persistent historical snapshots remain outside this increment.
+
+## Phase 4 providers and checkpoints
+
+The collector registry binds each source to a fixed provider host and OAuth audience. Graph and Defender for Endpoint use distinct resource-scoped token acquisition tasks, while the tenant's confidential client retains its audience-scoped MSAL cache. The reader validates continuation origin and resource path and applies a separate Endpoint request pool. A fixed read-only Graph hunting POST shares the bounded reader with a one-request hunting pool. Other collection operations use GET.
+
+Jobs now retain their own scoped cursor through job expiry. Page and time slice exhaustion pauses work and preserves the completed target index. The deployment remains read-only and memory-only. Data-at-rest snapshots and restart recovery need a separate storage design.

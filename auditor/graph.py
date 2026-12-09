@@ -6,7 +6,7 @@ import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Literal
 from uuid import UUID
@@ -15,11 +15,17 @@ import httpx
 from pydantic import BaseModel, Field, JsonValue
 
 from auditor.projection import IDENTIFIER, MAX_FIELDS_BYTES, configured
-from auditor.registry import REGISTRY, Domain
+from auditor.registry import REGISTRY, Domain, Provider
 
-GRAPH = "https://graph.microsoft.com"
 MAX_PAGE_BYTES = 512 * 1024
 MAX_PAGES = 6
+HUNTING_URL = "https://graph.microsoft.com/v1.0/security/runHuntingQuery"
+HUNTING_QUERY = (
+    "DeviceInfo | where Timestamp >= ago(7d) "
+    "| summarize arg_max(Timestamp, AadDeviceId, OSPlatform, OSBuild, OnboardingStatus, SensorHealthState) by DeviceId "
+    "| top 51 by Timestamp desc "
+    "| project DeviceId, Timestamp, AadDeviceId, OSPlatform, OSBuild, OnboardingStatus, SensorHealthState"
+)
 
 
 class Evidence(BaseModel):
@@ -28,6 +34,7 @@ class Evidence(BaseModel):
     collected_at: datetime
     configured: dict[str, JsonValue]
     property_states: dict[str, str] = Field(default_factory=dict)
+    redacted_fields: list[str] = Field(default_factory=list)
     truncated_fields: list[str] = Field(default_factory=list)
     untrusted_text: Literal[True] = True
 
@@ -37,7 +44,10 @@ class Collection(BaseModel):
     domain: Domain
     workload: str
     source: str
-    api_version: Literal["v1.0", "beta"] = "v1.0"
+    provider: Provider = Provider.GRAPH
+    query_template: str | None = None
+    lookback_days: int | None = None
+    api_version: Literal["v1.0", "beta", "unversioned"] = "v1.0"
     required_permission: str
     started_at: datetime
     freshness: Literal["live"] = "live"
@@ -99,7 +109,11 @@ def correlation(value: str | None) -> UUID | None:
 
 
 def next_url(
-    value: object, path: str, static_query: dict[str, str] | None = None
+    value: object,
+    path: str,
+    static_query: dict[str, str] | None = None,
+    *,
+    provider: Provider = Provider.GRAPH,
 ) -> httpx.URL:
     if not isinstance(value, str) or len(value) > 8192:
         raise GraphFailure("invalid_continuation")
@@ -116,7 +130,7 @@ def next_url(
         url.raw_path.split(b"?")[0],
     ) != (
         "https",
-        "graph.microsoft.com",
+        provider.host,
         None,
         b"",
         "",
@@ -135,26 +149,47 @@ def next_url(
         keys
     ):
         raise GraphFailure("invalid_continuation")
+    if provider is Provider.ENDPOINT:
+        skip = url.params.get("$skip")
+        if skip is not None and not re.fullmatch(r"[0-9]{1,8}", skip):
+            raise GraphFailure("invalid_continuation")
     return url
 
 
 class Graph:
-    def __init__(self, token: Callable[[], str], transport=None):
-        self.token = token
+    def __init__(
+        self,
+        token: Callable[[], str],
+        transport=None,
+        *,
+        endpoint_token: Callable[[], str] | None = None,
+    ):
+        self.tokens = {Provider.GRAPH: token}
+        if endpoint_token is not None:
+            self.tokens[Provider.ENDPOINT] = endpoint_token
         self.transport = transport
         self.cursors: dict[str, Cursor] = {}
         self.catalogues = {}
         self.requests = asyncio.Semaphore(8)
         self.intune_requests = asyncio.Semaphore(4)
-        self.token_task: asyncio.Task[str] | None = None
+        self.token_tasks: dict[Provider, asyncio.Task[str]] = {}
+        self.endpoint_requests = asyncio.Semaphore(2)
+        self.hunting_requests = asyncio.Semaphore(1)
+        self.definitions = {}
 
-    async def token_for_collection(self) -> str:
-        if self.token_task is None or self.token_task.done():
-            self.token_task = asyncio.create_task(asyncio.to_thread(self.token))
-        return await asyncio.shield(self.token_task)
+    async def token_for_collection(self, provider: Provider = Provider.GRAPH) -> str:
+        task = self.token_tasks.get(provider)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(self.tokens[provider]))
+            self.token_tasks[provider] = task
+        return await asyncio.shield(task)
 
     async def read_page(self, client, url, max_bytes):
-        async with client.stream("GET", url) as response:
+        hunting = str(url) == HUNTING_URL
+        options = {"json": {"query": HUNTING_QUERY}} if hunting else {}
+        async with client.stream(
+            "POST" if hunting else "GET", url, **options
+        ) as response:
             request_id = correlation(response.headers.get("request-id"))
             status = response.status_code
             if status == 200:
@@ -183,6 +218,12 @@ class Graph:
         for attempt in range(3):
             try:
                 async with self.requests:
+                    if str(url) == HUNTING_URL:
+                        async with self.hunting_requests:
+                            return await self.read_page(client, url, max_bytes)
+                    if url.host == Provider.ENDPOINT.host:
+                        async with self.endpoint_requests:
+                            return await self.read_page(client, url, max_bytes)
                     if "/deviceManagement/" in url.path:
                         async with self.intune_requests:
                             return await self.read_page(client, url, max_bytes)
@@ -280,13 +321,14 @@ class Graph:
         object_id: UUID | str | None,
         *,
         parent_id: str | None = None,
-        continuation: str | None = None,
+        continuation: str | Cursor | None = None,
         match_field: Literal["appId", "templateId"] | None = None,
         app_role_ids: tuple[str, ...] = (),
         delegated_scope_ids: tuple[str, ...] = (),
         delegated_scope_names: tuple[str, ...] = (),
         summary: bool = False,
         selected_fields: tuple[str, ...] = (),
+        deadline_seconds: float = 30,
     ) -> Collection:
         collector = REGISTRY[domain]
         lookup = str(object_id) if object_id is not None else None
@@ -305,10 +347,21 @@ class Graph:
         if collector.parent_filter and correlation(parent_id) is None:
             raise ValueError("This collector requires a parent UUID")
         if collector.mode == "object":
-            if not lookup or correlation(lookup) is None:
+            if not lookup or not re.fullmatch(IDENTIFIER, lookup):
+                raise ValueError("This collector requires an object ID")
+            if collector.object_requires_uuid and correlation(lookup) is None:
                 raise ValueError("This collector requires an object UUID")
             path = path.replace("{object}", lookup)
         query = {}
+        if collector.top:
+            query["$top"] = str(collector.top)
+        if collector.recent_days:
+            now = datetime.now(UTC).replace(microsecond=0)
+            start = now - timedelta(days=collector.recent_days)
+            query["$filter"] = (
+                f"createdDateTime ge {start.isoformat()} and createdDateTime le {now.isoformat()}"
+            )
+
         if collector.select:
             query["$select"] = "id," + collector.select.replace(" ", ",")
         if collector.parent_filter:
@@ -340,7 +393,14 @@ class Graph:
             domain=domain,
             workload=collector.workload,
             evidence_category=collector.evidence_category,
-            source=f"{GRAPH}{path}",
+            source=f"https://{collector.provider.host}{path}",
+            provider=collector.provider,
+            query_template="device_info_sensor_presence@1"
+            if domain is Domain.HUNTING_SENSORS
+            else None,
+            lookback_days=7
+            if domain is Domain.HUNTING_SENSORS
+            else collector.recent_days,
             api_version=collector.version,
             required_permission=collector.permission,
             projection="selected"
@@ -390,6 +450,12 @@ class Graph:
         )
         if selected_fields:
             fields = " ".join(selected_fields)
+        cache_definition = domain is Domain.CATALOG_DEFINITION and not continuation
+        if cache_definition:
+            cached = self.definitions.get(scope)
+            if cached and cached[0] > time.monotonic():
+                return cached[1].model_copy(deep=True)
+            self.definitions.pop(scope, None)
         if collector.select and (summary or selected_fields):
             allowed = [
                 field for field in fields.split() if field in collector.select.split()
@@ -403,10 +469,16 @@ class Graph:
         seen = set()
         properties_incomplete = False
         if continuation:
-            cursor = self.cursors.get(continuation)
+            cursor = (
+                continuation
+                if isinstance(continuation, Cursor)
+                else self.cursors.get(continuation)
+            )
             if not cursor or cursor.scope != scope or cursor.expires < time.monotonic():
                 raise ValueError("Invalid or expired continuation")
             url, offset = cursor.url, cursor.offset
+            if collector.recent_days:
+                query["$filter"] = url.params["$filter"]
             ids.update(cursor.ids)
             seen.update(cursor.visited)
             properties_incomplete = cursor.properties_incomplete
@@ -419,9 +491,9 @@ class Graph:
             )
 
         try:
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(min(30, deadline_seconds)):
                 try:
-                    token = await self.token_for_collection()
+                    token = await self.token_for_collection(collector.provider)
                 except Exception:  # noqa: BLE001 - never expose authentication diagnostics
                     raise GraphFailure("token_unavailable") from None
                 async with httpx.AsyncClient(
@@ -463,6 +535,15 @@ class Graph:
                             if collector.mode == "list"
                             else [page]
                         )
+                        if domain is Domain.HUNTING_SENSORS:
+                            rows = page.get("results")
+                            if isinstance(rows, list):
+                                rows = [
+                                    row | {"id": row.get("DeviceId")}
+                                    if isinstance(row, dict)
+                                    else row
+                                    for row in rows
+                                ]
                         if not isinstance(rows, list):
                             raise GraphFailure("invalid_response")
                         result.pages_read += 1
@@ -522,8 +603,17 @@ class Graph:
                                                 or entry.get("value") in names
                                             )
                                         ]
-                            settings, truncated = configured(domain, item, fields)
-                            remaining = MAX_FIELDS_BYTES
+                            redacted = set()
+                            if domain is Domain.INCIDENTS and "assignedTo" in item:
+                                item = item | {"isAssigned": bool(item["assignedTo"])}
+                            settings, truncated = configured(
+                                domain, item, fields, redacted=redacted
+                            )
+                            remaining = (
+                                60_000
+                                if domain is Domain.CATALOG_SETTING
+                                else MAX_FIELDS_BYTES
+                            )
                             for field in sorted(
                                 settings, key=lambda key: len(json.dumps(settings[key]))
                             ):
@@ -539,10 +629,13 @@ class Graph:
                                 collected_at=collected_at or datetime.now(UTC),
                                 configured=settings,
                                 truncated_fields=sorted(truncated),
+                                redacted_fields=sorted(redacted),
                                 property_states={
                                     field: (
                                         "partially_collected"
                                         if field in truncated
+                                        else "redacted"
+                                        if field in redacted
                                         else "unknown"
                                         if settings.get(field) is None
                                         else "configured"
@@ -554,6 +647,8 @@ class Graph:
                             if len(result.evidence) == limit or size > byte_budget:
                                 if not result.evidence:
                                     raise GraphFailure("object_output_size_limit")
+                                if domain is Domain.HUNTING_SENSORS:
+                                    raise GraphFailure("hunting_result_limit")
                                 result.continuation = checkpoint(index)
                                 raise GraphFailure(
                                     "result_limit"
@@ -576,6 +671,23 @@ class Graph:
                         following = (
                             page.get(link_key) if collector.mode == "list" else None
                         )
+                        if (
+                            following is None
+                            and collector.provider is Provider.ENDPOINT
+                            and collector.top
+                            and len(rows) >= collector.top
+                        ):
+                            following = str(
+                                url.copy_merge_params(
+                                    {
+                                        "$skip": str(
+                                            int(url.params.get("$skip", "0"))
+                                            + len(rows)
+                                        ),
+                                        "$top": str(collector.top),
+                                    }
+                                )
+                            )
                         if following is None or (
                             lookup is not None and result.evidence
                         ):
@@ -604,7 +716,9 @@ class Graph:
                         static_query = {
                             key: value for key, value in query.items() if key != "$top"
                         }
-                        url = next_url(following, path, static_query)
+                        url = next_url(
+                            following, path, static_query, provider=collector.provider
+                        )
                         visited_before_page = seen.copy()
                         if len(seen) >= 1024:
                             raise GraphFailure("inventory_page_tracking_limit")
@@ -616,12 +730,13 @@ class Graph:
         except TimeoutError:
             result.limitation = "request_deadline"
             result.retryable = True
-            result.continuation = checkpoint(offset)
+            if domain is not Domain.HUNTING_SENSORS:
+                result.continuation = checkpoint(offset)
         except GraphFailure as failure:
             result.limitation = str(failure)
             result.retryable = failure.retryable
             result.retry_after_seconds = failure.retry_after
-            if failure.retryable:
+            if failure.retryable and domain is not Domain.HUNTING_SENSORS:
                 result.continuation = checkpoint(offset)
             if failure.request_id:
                 result.request_ids.append(failure.request_id)
@@ -639,6 +754,13 @@ class Graph:
             )
         result.truncated |= result.continuation is not None
         result.completed_at = datetime.now(UTC)
+        if cache_definition and result.status == "complete" and result.evidence:
+            if len(self.definitions) >= 64:
+                self.definitions.pop(next(iter(self.definitions)))
+            self.definitions[scope] = (
+                time.monotonic() + 300,
+                result.model_copy(deep=True),
+            )
         return result
 
 

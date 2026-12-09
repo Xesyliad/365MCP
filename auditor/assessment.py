@@ -110,7 +110,26 @@ INTUNE_CONFIG_CHECKS = {
     ),
 }
 INTUNE_REF = "https://learn.microsoft.com/en-us/intune/intune-service/protect/device-compliance-get-started"
+ENDPOINT_CHECKS = {
+    "DEFENDER-SENSOR-HEALTH@1": (
+        "healthStatus",
+        "The selected device reports an active sensor.",
+    ),
+    "DEFENDER-ONBOARDING@1": (
+        "onboardingStatus",
+        "The selected device reports onboarding.",
+    ),
+    "DEFENDER-MACHINE-RISK@1": (
+        "riskScore",
+        "The selected device reports risk below high.",
+    ),
+}
+ENDPOINT_REF = "https://learn.microsoft.com/en-us/defender-endpoint/api/machine"
 OBSERVATIONS = {
+    **{
+        name: Observation(Domain.ENDPOINT_MACHINES, expectation, ENDPOINT_REF)
+        for name, (_, expectation) in ENDPOINT_CHECKS.items()
+    },
     **{
         name: Observation(
             domain,
@@ -415,6 +434,41 @@ def observe(control_id, result: Collection, dependency=None, credential_max_days
             "unknown",
             "Absence of an explicit exclusion in this projection cannot establish complete scope.",
         )
+    if control_id in ENDPOINT_CHECKS:
+        field, _ = ENDPOINT_CHECKS[control_id]
+        value = config.get(field)
+        value = value.lower() if isinstance(value, str) else None
+        observed_at = timestamp(config.get("lastSeen"))
+        if (
+            observed_at is None
+            or not 0 <= (result.started_at - observed_at).total_seconds() <= 7 * 86400
+        ):
+            return (
+                "unknown",
+                "The sensor observation is missing a usable timestamp or is older than seven days.",
+            )
+        if field == "onboardingStatus" and value in {
+            "unsupported",
+            "unsupportedplatform",
+        }:
+            return (
+                "not_applicable",
+                "Defender reports an unsupported endpoint platform.",
+            )
+        expected = {
+            "healthStatus": (
+                {"active"},
+                {"inactive", "impairedcommunication", "nosensordata"},
+            ),
+            "onboardingStatus": ({"onboarded"}, {"canbeonboarded"}),
+            "riskScore": ({"none", "low", "medium"}, {"high"}),
+        }
+        passes, fails = expected[field]
+        if value in passes:
+            return "pass", f"The recent sensor record reports {field}={value}."
+        if value in fails:
+            return "fail", f"The recent sensor record reports {field}={value}."
+        return "unknown", f"The sensor record does not establish {field}."
     if control_id in INTUNE_CONFIG_CHECKS:
         _, field = INTUNE_CONFIG_CHECKS[control_id]
         value = config.get(field)
@@ -575,7 +629,12 @@ def assess_observation(control_id, evidence, dependency=None, credential_max_day
         "reason": reason,
         "expectation": control.expectation,
         "assessment_scope": "selected_object",
-        "observation_type": "configured_condition",
+        "observation_type": evidence.evidence_category
+        if control_id in ENDPOINT_CHECKS
+        else "configured_condition",
+        "inventory_complete": evidence.inventory_complete,
+        "projected_properties_complete": evidence.projected_properties_complete,
+        "evidence_freshness": evidence.freshness,
         "actionable_finding": False,
         "confidence": "high_for_observed_property"
         if status in ("pass", "fail")

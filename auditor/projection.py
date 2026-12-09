@@ -90,9 +90,13 @@ NESTED_FIELDS.update(
         "simpleSettingCollectionValue": SETTING_VALUE,
         "groupSettingCollectionValue": SETTING_VALUE,
         "groupSettingValue": SETTING_VALUE,
-        "settingInstanceTemplateReference": "settingInstanceTemplateId",
-        "settingValueTemplateReference": "settingValueTemplateId useTemplateDefault",
+        "settingInstanceTemplateReference": "@odata.type settingInstanceTemplateId",
+        "settingValueTemplateReference": "@odata.type settingValueTemplateId useTemplateDefault",
         "templateReference": "templateId templateFamily templateDisplayName templateDisplayVersion",
+        "applicability": "@odata.type platform deviceMode technologies",
+        "options": "@odata.type itemId name displayName description optionValue",
+        "optionValue": "@odata.type value",
+        "controlScores": "controlName controlCategory score",
         "assignmentTarget": "@odata.type groupId collectionId deviceAndAppManagementAssignmentFilterType deviceAndAppManagementAssignmentFilterId",
     }
 )
@@ -105,7 +109,8 @@ for key in (
     NESTED_FIELDS[key] = "usersAndGroups applications"
 
 
-def project(item, fields, truncated, parent="", depth=0):
+def project(item, fields, truncated, redacted, path=()):
+    parent = path[-1] if path else ""
     result = {}
     for key in fields.split():
         if key not in item:
@@ -119,41 +124,50 @@ def project(item, fields, truncated, parent="", depth=0):
             and (isinstance(item[key], dict) and "@odata.type" in item[key])
         ):
             nested = NESTED_FIELDS["assignmentTarget"]
-        if key == "value" and parent in {
-            "simpleSettingValue",
-            "simpleSettingCollectionValue",
-        }:
-            raw = item[key]
-            if isinstance(raw, str) or str(
-                item.get("@odata.type", "")
-            ).lower().endswith("secretsettingvalue"):
-                truncated.add(key)
-                continue
+        if key == "value" and (
+            parent
+            in {
+                "simpleSettingValue",
+                "simpleSettingCollectionValue",
+                "optionValue",
+                "defaultValue",
+                "defaultSettingValue",
+            }
+            and (
+                not isinstance(item[key], (bool, int, float, type(None)))
+                or "secret" in str(item.get("@odata.type", "")).lower()
+            )
+        ):
+            redacted.add(path[0])
+            continue
         field_truncations = set()
-        result[key] = bounded(item[key], nested, field_truncations, key, depth)
+        result[key] = bounded(
+            item[key], nested, field_truncations, redacted, (*path, key)
+        )
         if field_truncations:
             truncated.update(field_truncations)
             truncated.add(key)
     return result
 
 
-def bounded(value, fields, truncated, key, depth):
+def bounded(value, fields, truncated, redacted, path):
+    key = path[-1]
     if isinstance(value, dict):
-        if not fields or depth >= 12:
+        if not fields or len(path) >= 24:
             truncated.add(key)
             return None
         if (key in SETTING_INSTANCE.split() or key == "settingInstance") and (
             set(value) - set(fields.split())
         ):
             truncated.add(key)
-        return project(value, fields, truncated, key, depth + 1)
+        return project(value, fields, truncated, redacted, path)
     if isinstance(value, list):
         if len(value) > MAX_VALUES or any(
             isinstance(element, list) for element in value[:MAX_VALUES]
         ):
             truncated.add(key)
         return [
-            bounded(element, fields, truncated, key, depth + 1)
+            bounded(element, fields, truncated, redacted, path)
             for element in value[:MAX_VALUES]
             if not isinstance(element, list)
         ]
@@ -171,9 +185,11 @@ def bounded(value, fields, truncated, key, depth):
     return value
 
 
-def configured(domain, item, fields):
+def configured(domain, item, fields, *, redacted=None):
     truncated = set()
-    result = project(item, fields, truncated)
+    if redacted is None:
+        redacted = set()
+    result = project(item, fields, truncated, redacted)
     if domain is Domain.CONDITIONAL_ACCESS:
         grants = result.get("grantControls")
         if isinstance(grants, dict) and isinstance(grants.get("builtInControls"), list):

@@ -16,6 +16,7 @@ class Kind(StrEnum):
     USER = "user"
     GROUP = "group"
     ROLE = "role_template"
+    SETTING_DEFINITION = "intune_setting_definition"
     ROLE_DEFINITION = "role_definition"
     APPLICATION = "application_id"
     PRINCIPAL = "service_principal"
@@ -34,6 +35,7 @@ class Reference(BaseModel):
     delegated_scope_names: Annotated[
         list[ObjectID], Field(max_length=12, default_factory=list)
     ]
+    choice_value: ObjectID | None = None
     app_role_ids: Annotated[list[ObjectID], Field(max_length=12, default_factory=list)]
 
 
@@ -42,6 +44,7 @@ TARGETS = {
     Kind.GROUP: (Domain.GROUPS, None),
     Kind.ROLE: (Domain.ROLE_DEFINITIONS, "templateId"),
     Kind.APPLICATION: (Domain.RESOURCE_BY_APP, None),
+    Kind.SETTING_DEFINITION: (Domain.CATALOG_DEFINITION, None),
     Kind.ROLE_DEFINITION: (Domain.ROLE_DEFINITION, None),
     Kind.PRINCIPAL: (Domain.RESOURCE_PRINCIPAL, None),
     Kind.LOCATION: (Domain.NAMED_LOCATIONS, None),
@@ -182,9 +185,34 @@ async def resolve(graph: Graph, tenant_id, reference: Reference):
         status = result.evidence_state
     else:
         status = "resolved" if result.evidence else "unresolved"
+    choice = None
+    if reference.kind is Kind.SETTING_DEFINITION and reference.choice_value:
+        definition = result.evidence[0].configured if result.evidence else {}
+        options = definition.get("options")
+        matches = (
+            [
+                option
+                for option in options
+                if isinstance(option, dict)
+                and option.get("itemId") == reference.choice_value
+            ]
+            if isinstance(options, list)
+            else []
+        )
+        choice = {
+            "raw_value": reference.choice_value,
+            "status": "resolved"
+            if len(matches) == 1 and result.status == "complete"
+            else "unresolved",
+            "definition_option": matches[0]
+            if len(matches) == 1 and result.status == "complete"
+            else None,
+            "default_option_id": definition.get("defaultOptionId"),
+        }
     return {
         "reference": reference.model_dump(mode="json"),
         "status": status,
+        "choice_interpretation": choice,
         "collection": result.model_dump(mode="json"),
         "delegated_permissions": permission_names(
             result, reference.delegated_scope_ids, field="oauth2PermissionScopes"

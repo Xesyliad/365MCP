@@ -2,6 +2,25 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 
+class Provider(StrEnum):
+    GRAPH = "microsoft_graph"
+    ENDPOINT = "defender_for_endpoint"
+
+    @property
+    def host(self):
+        return (
+            "api.security.microsoft.com"
+            if self is Provider.ENDPOINT
+            else "graph.microsoft.com"
+        )
+
+    @property
+    def audience(self):
+        if self is Provider.ENDPOINT:
+            return "https://api.securitycenter.microsoft.com"
+        return "https://graph.microsoft.com"
+
+
 class Domain(StrEnum):
     CONDITIONAL_ACCESS = "entra.conditional_access"
     NAMED_LOCATIONS = "entra.named_locations"
@@ -43,6 +62,8 @@ class Domain(StrEnum):
     CROSS_TENANT = "entra.cross_tenant_default"
     CROSS_TENANT_PARTNERS = "entra.cross_tenant_partners"
     DEVICE_CONFIGURATION = "intune.device_configuration"
+    CATALOG_SETTING = "intune.configuration_policy_setting"
+    CATALOG_DEFINITION = "intune.configuration_setting_definition"
     CATALOG_POLICIES = "intune.configuration_policies"
     CATALOG_SETTINGS = "intune.configuration_policy_settings"
     CATALOG_ASSIGNMENTS = "intune.configuration_policy_assignments"
@@ -53,6 +74,18 @@ class Domain(StrEnum):
     ASSIGNMENT_FILTERS = "intune.assignment_filters"
     ENTRA_DEVICES = "entra.devices"
     MANAGED_DEVICES = "intune.managed_devices"
+    ENDPOINT_MACHINES = "defender.endpoint_machines"
+    VULNERABILITIES = "defender.vulnerabilities"
+    DEVICE_VULNERABILITIES = "defender.device_vulnerabilities"
+    SOFTWARE = "defender.software"
+    RECOMMENDATIONS = "defender.recommendations"
+    HUNTING_SENSORS = "defender.hunting_sensor_presence"
+    INCIDENTS = "defender.incidents"
+    ALERTS = "defender.alerts"
+    SECURE_SCORES = "secure_score.history"
+    SECURE_SCORE_PROFILES = "secure_score.control_profiles"
+    CONFIG_SETTING_STATUS = "intune.configuration_setting_status"
+    COMPLIANCE_SETTING_STATUS = "intune.compliance_setting_status"
     DEVICE_COMPLIANCE = "intune.device_compliance"
 
 
@@ -68,14 +101,25 @@ class Collector:
     collection_property: str = "value"
     parent_filter: str = ""
     evidence_category: str = "configured"
+    object_requires_uuid: bool = True
+    provider: Provider = Provider.GRAPH
+    workload_name: str | None = None
+    top: int | None = None
+    recent_days: int | None = None
 
     @property
     def version(self) -> str:
-        return self.path.split("/")[1]
+        return (
+            "unversioned"
+            if self.provider is Provider.ENDPOINT
+            else self.path.split("/")[1]
+        )
 
     @property
     def workload(self) -> str:
-        return "Intune" if "/deviceManagement/" in self.path else "Entra ID"
+        return self.workload_name or (
+            "Intune" if "/deviceManagement/" in self.path else "Entra ID"
+        )
 
 
 def entra(path, permission, fields, **options):
@@ -130,7 +174,109 @@ def intune(path, fields, *, beta=False, permission=INTUNE, **options):
     )
 
 
+def endpoint(path, permission, fields, category, *, vulnerability_management=False):
+    workload = (
+        "Defender Vulnerability Management"
+        if vulnerability_management
+        else "Defender for Endpoint"
+    )
+    return Collector(
+        f"/api/{path}",
+        permission,
+        fields,
+        provider=Provider.ENDPOINT,
+        workload_name=workload,
+        top=50,
+        evidence_category=category,
+        limitation="Requires applicable Defender entitlement and available telemetry. Commercial global endpoint.",
+    )
+
+
 REGISTRY = {
+    Domain.ENDPOINT_MACHINES: endpoint(
+        "machines",
+        "Machine.Read.All",
+        "aadDeviceId osPlatform osBuild version osArchitecture healthStatus onboardingStatus "
+        "riskScore exposureLevel firstSeen lastSeen rbacGroupId isAadJoined deviceValue",
+        "sensor_reported",
+    ),
+    Domain.VULNERABILITIES: endpoint(
+        "vulnerabilities",
+        "Vulnerability.Read.All",
+        "name severity cvssV3 cvssVector epss exposedMachines publishedOn updatedOn firstDetected "
+        "publicExploit exploitVerified exploitInKit cveSupportability status",
+        "exposure_reported",
+        vulnerability_management=True,
+    ),
+    Domain.DEVICE_VULNERABILITIES: endpoint(
+        "vulnerabilities/machinesVulnerabilities",
+        "Vulnerability.Read.All",
+        "machineId cveId fixingKbId productName productVendor productVersion severity",
+        "device_exposure_reported",
+        vulnerability_management=True,
+    ),
+    Domain.SOFTWARE: endpoint(
+        "Software",
+        "Software.Read.All",
+        "name vendor weaknesses exposedMachines impactScore publicExploit activeAlert",
+        "software_inventory",
+        vulnerability_management=True,
+    ),
+    Domain.RECOMMENDATIONS: endpoint(
+        "recommendations",
+        "SecurityRecommendation.Read.All",
+        "productName vendor recommendationCategory subCategory recommendedVersion severityScore "
+        "remediationType status totalMachineCount exposedMachinesCount configScoreImpact exposureImpact",
+        "provider_recommendation",
+        vulnerability_management=True,
+    ),
+    Domain.HUNTING_SENSORS: entra(
+        "security/runHuntingQuery",
+        "ThreatHunting.Read.All",
+        "Timestamp AadDeviceId OSPlatform OSBuild OnboardingStatus SensorHealthState",
+        workload_name="Defender XDR",
+        evidence_category="sensor_telemetry",
+        limitation="Fixed DeviceInfo template v1, seven days, at most 50 rows. Requires Defender hunting and DeviceInfo telemetry.",
+    ),
+    Domain.INCIDENTS: entra(
+        "security/incidents",
+        "SecurityIncident.Read.All",
+        "status severity classification determination createdDateTime lastUpdateDateTime isAssigned",
+        workload_name="Defender XDR",
+        evidence_category="incident_reported",
+        top=10,
+        recent_days=7,
+        limitation="Requires Defender XDR entitlement and available incidents in the seven-day collection window.",
+    ),
+    Domain.ALERTS: entra(
+        "security/alerts_v2",
+        "SecurityAlert.Read.All",
+        "incidentId serviceSource detectionSource severity category status classification determination "
+        "createdDateTime lastUpdateDateTime resolvedDateTime firstActivityDateTime lastActivityDateTime mitreTechniques",
+        workload_name="Defender XDR",
+        evidence_category="alert_reported",
+        top=10,
+        recent_days=7,
+        limitation="Requires applicable Defender workload entitlement. Raw alert artefacts are excluded.",
+    ),
+    Domain.SECURE_SCORES: entra(
+        "security/secureScores",
+        "SecurityEvents.Read.All",
+        "createdDateTime currentScore maxScore enabledServices controlScores",
+        workload_name="Microsoft Secure Score",
+        evidence_category="provider_score",
+        top=5,
+        limitation="Provider scores depend on applicable service coverage and scoring methodology.",
+    ),
+    Domain.SECURE_SCORE_PROFILES: entra(
+        "security/secureScoreControlProfiles",
+        "SecurityEvents.Read.All",
+        "title actionType controlCategory service maxScore rank deprecated lastModifiedDateTime remediation",
+        workload_name="Microsoft Secure Score",
+        evidence_category="provider_score_definition",
+        top=20,
+        limitation="Profiles describe Microsoft scoring controls and can change independently of tenant configuration.",
+    ),
     Domain.CONDITIONAL_ACCESS: entra(
         CA + "policies",
         POLICY,
@@ -361,6 +507,22 @@ REGISTRY = {
         "settingCount roleScopeTagIds templateReference isAssigned",
         beta=True,
     ),
+    Domain.CATALOG_SETTING: intune(
+        "configurationPolicies/{parent}/settings/{object}",
+        "settingInstance",
+        beta=True,
+        mode="object",
+        object_requires_uuid=False,
+    ),
+    Domain.CATALOG_DEFINITION: intune(
+        "configurationSettings/{object}",
+        "@odata.type name displayName description version "
+        "applicability baseUri offsetUri defaultOptionId options",
+        beta=True,
+        mode="object",
+        object_requires_uuid=False,
+        evidence_category="setting_definition",
+    ),
     Domain.CATALOG_SETTINGS: intune(
         "configurationPolicies/{parent}/settings",
         "settingInstance",
@@ -381,6 +543,16 @@ REGISTRY = {
         "deviceCompliancePolicies/{parent}/assignments",
         "target",
         evidence_category="assigned",
+    ),
+    Domain.CONFIG_SETTING_STATUS: intune(
+        "deviceConfigurations/{parent}/deviceSettingStateSummaries",
+        "settingName compliantDeviceCount nonCompliantDeviceCount conflictDeviceCount errorDeviceCount notApplicableDeviceCount",
+        evidence_category="deployment_reported",
+    ),
+    Domain.COMPLIANCE_SETTING_STATUS: intune(
+        "deviceCompliancePolicies/{parent}/deviceSettingStateSummaries",
+        "settingName compliantDeviceCount nonCompliantDeviceCount conflictDeviceCount errorDeviceCount notApplicableDeviceCount",
+        evidence_category="compliance_measured",
     ),
     Domain.CONFIG_STATUS: intune(
         "deviceConfigurations/{parent}/deviceStatuses",

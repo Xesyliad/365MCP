@@ -45,3 +45,19 @@ The previous workload table remains applicable to Intune and the other Microsoft
 | Orchestration | Explicit-target jobs, bounded pages, progress, cancellation and resume while state is retained. | Persistent snapshots, automatic target discovery, comprehensive audit profiles and permission preflight remain outstanding. |
 
 Use the [external acceptance prompt](acceptance-phase3.md) to verify these collectors against a configured tenant. Report unavailable endpoints and missing permissions separately from successful empty results.
+
+## Phase 4 increment
+
+| Area | Implemented | Outstanding |
+|---|---|---|
+| Intune setting integrity | Nested typed values, distinct resource truncation and simple-value redaction, individual setting retrieval with a larger output budget, and cached definition lookup with exact option ID matching. | Arbitrary nested subsetting, guaranteed recovery of arrays exceeding projection limits, full units and option metadata, default reconciliation across templates. |
+| Intune deployment | Traditional configuration and compliance per-setting state summaries, preserving service-reported conflict counts separately from static configuration. | Modern Settings Catalog and Endpoint Security deployment, affected identity and device joins, filter evaluation, static overlap analysis, tenant-wide compliance settings and remaining administrative collectors. |
+| Audit jobs | Renewed page/time budgets, retained checkpoints and completed pages, explicit outstanding targets and limits. | Durable snapshots, process restart recovery, automatic workload profiles and historical drift. |
+| Defender for Endpoint | Commercial global device inventory, sensor and onboarding metadata, device risk, and three deterministic device observations. | Antivirus runtime health, ASR events, firewall telemetry, patch policy comparison and coverage assessment at population scale. |
+| Defender Vulnerability Management | Software catalogue, CVEs, device/software exposure associations, and recommendation metadata. | Lifecycle, complete remediation advice, exception details and broader patch correlations. Exposure, exploit availability, and actual compromise remain distinct. |
+| Defender XDR | Bounded incident and alert metadata, one opt-in sensor presence hunting template. | Associated detailed artefacts, arbitrary date and status filters, incident assurance controls, and workload-specific Office, Identity and Cloud Apps configuration. |
+| Secure Score | Score history, control scores and profiles through Microsoft Graph. | Historical causal attribution, cross-checks against operational evidence, maturity or compliance evaluation. |
+| Device correlation | Bounded exact Entra device ID matching across three inventories with ambiguity and scope disclosure. | Correlation beyond the initial 50-row bounded scan, vulnerability and alert joins, and policy delivery conclusions. |
+| Access diagnostics | Read-only list probes distinguish successful access and available failure codes. | Token claim inspection, independent differentiation of missing consent and licensing, regional Defender endpoints and sovereign clouds. |
+
+See the [external Phase 4 acceptance prompt](acceptance-phase4.md).

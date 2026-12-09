@@ -433,6 +433,7 @@ def test_intune_settings_preserve_nested_choices_and_withhold_secret_values():
     choice = result.evidence[0].configured["settingInstance"]["choiceSettingValue"]
     assert choice["value"] == "synthetic_parent_enabled"
     assert choice["children"][0]["simpleSettingValue"]["value"] == 5
+    redacted = set()
     data, truncated = configured(
         Domain.CATALOG_SETTINGS,
         {
@@ -441,8 +442,10 @@ def test_intune_settings_preserve_nested_choices_and_withhold_secret_values():
             },
         },
         "settingInstance",
+        redacted=redacted,
     )
-    assert "settingInstance" in truncated
+    assert not truncated
+    assert redacted == {"settingInstance"}
     assert "opaque synthetic secret" not in str(data)
 
 

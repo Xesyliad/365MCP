@@ -1,0 +1,11 @@
+# External Codex client acceptance prompt
+
+Test the deployed Phase 4 increment using your configured tenant endpoint and the existing MCP credentials. Use read-only MCP calls and report aggregate counts and limitation codes. Keep identifiers, tokens, credentials and raw operational evidence out of the report.
+
+1. Discover the tenant, tools and provider catalogue. Confirm evidence schema 2.0, backward-compatible Phase 3 calls, and tenant-scope denial with an unauthorised tenant ID.
+2. Paginate full service principal inventory and compare distinct object IDs with summary inventory. Resolve an existing application role GUID and directory role definition. Evaluate a known long-lived credential against a documented threshold.
+3. Retrieve nested Settings Catalog settings and one individual setting by policy plus setting ID. Check typed choices and template references. Compare redaction, truncation and actual values. Resolve a known option by its exact ID against the returned definition. Report an unavailable or unresolved definition without guessing.
+4. Start an audit spanning multiple domains with a deliberately small page budget. Resume until terminal state. Verify increasing page indices, no repeated completed targets, available earlier evidence and explicit failures or outstanding targets. Repeat with a time budget shorter than the work if safe.
+5. Run bounded permission probes for each authorised provider. Collect machines, CVEs, software, recommendations, device exposure associations, incidents, alerts and Secure Score as available. Verify unauthorised access is distinguishable from a successful empty result. Check that artefacts and hostnames are absent.
+6. Collect the fixed sensor hunting domain. Check template version, seven-day scope, bounded output, result limitations and any missing entitlement. Confirm the tool schema accepts no query text. Correlate a current Intune device using its Entra device ID and evaluate the Defender sensor health control where telemetry is available. Treat unknown, incomplete and stale evidence as such.
+7. Return pass, fail, access/entitlement blocked, or unverified for each step. Distinguish deployed functionality from open items in the coverage register. Avoid changing policies, granting permissions or forcing throttling in production.

@@ -2,13 +2,13 @@
 
 import asyncio
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from auditor.graph import Collection, Graph
+from auditor.graph import Collection, Cursor, Graph
 from auditor.references import ObjectID
 from auditor.registry import REGISTRY, Domain
 
@@ -19,6 +19,10 @@ class JobTarget(BaseModel):
     object_id: ObjectID | None = None
     parent_id: ObjectID | None = None
 
+
+MAX_JOB_PAGES = 128
+MAX_SLICE_PAGES = 24
+MAX_TARGETS = 32
 
 JobProfile = Literal["inventory", "security_configuration", "targeted_investigation"]
 
@@ -33,7 +37,8 @@ class AuditJob:
     expires: float
     results: list[Collection] = field(default_factory=list)
     target_index: int = 0
-    continuation: str | None = None
+    continuation: Cursor | None = None
+    failures: list[dict] = field(default_factory=list)
     state: str = "queued"
     reason: str | None = None
     resume_after: float = 0
@@ -41,15 +46,18 @@ class AuditJob:
 
 
 class AuditJobs:
-    def __init__(self, graph: Graph):
+    def __init__(self, graph: Graph, retention_seconds: int = 600):
         self.graph = graph
+        self.retention_seconds = retention_seconds
         self.jobs: dict[UUID, AuditJob] = {}
         self.active = asyncio.Semaphore(1)
 
     def start(
         self,
         tenant_id: UUID,
-        targets: Annotated[list[JobTarget], Field(min_length=1, max_length=12)],
+        targets: Annotated[
+            list[JobTarget], Field(min_length=1, max_length=MAX_TARGETS)
+        ],
         profile: JobProfile,
         page_budget: int,
         active_seconds: int,
@@ -75,7 +83,7 @@ class AuditJobs:
             profile,
             page_budget,
             active_seconds,
-            time.monotonic() + 600,
+            time.monotonic() + self.retention_seconds,
         )
         self.jobs[job_id] = job
         job.task = asyncio.create_task(self.run(job))
@@ -89,12 +97,24 @@ class AuditJobs:
 
     async def run(self, job: AuditJob):
         try:
-            async with self.active, asyncio.timeout(job.active_seconds):
+            async with self.active:
+                deadline = min(time.monotonic() + job.active_seconds, job.expires)
                 job.state = "running"
                 job.reason = None
+                slice_pages = 0
                 while job.target_index < len(job.targets):
-                    if len(job.results) >= job.page_budget:
-                        job.state, job.reason = "incomplete", "job_page_budget"
+                    if time.monotonic() >= job.expires:
+                        job.state, job.reason = "expired", "job_retention_expired"
+                        return
+                    if len(job.results) >= MAX_JOB_PAGES:
+                        job.state, job.reason = "incomplete", "job_storage_limit"
+                        return
+                    if slice_pages >= job.page_budget:
+                        job.state, job.reason = "paused", "job_page_budget"
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        job.state, job.reason = "paused", "job_deadline"
                         return
                     target = job.targets[job.target_index]
                     result = await self.graph.collect(
@@ -105,27 +125,42 @@ class AuditJobs:
                         parent_id=target.parent_id,
                         continuation=job.continuation,
                         summary=job.profile == "inventory",
+                        deadline_seconds=remaining,
                     )
-                    job.results.append(result)
-                    job.continuation = result.continuation
+                    slice_pages += 1
+                    if result.continuation:
+                        cursor = self.graph.cursors.get(result.continuation)
+                        if cursor is None:
+                            job.state, job.reason = (
+                                "incomplete",
+                                "checkpoint_unavailable",
+                            )
+                            return
+                        job.continuation = replace(cursor, expires=job.expires)
+                    else:
+                        job.continuation = None
+                    if result.evidence or not result.retryable:
+                        job.results.append(result)
                     if result.retryable:
+                        if result.limitation == "request_deadline" and remaining <= 30:
+                            job.state, job.reason = "paused", "job_deadline"
+                            return
                         job.resume_after = time.monotonic() + (
                             result.retry_after_seconds or 2
                         )
                         job.state, job.reason = "paused", result.limitation
                         return
                     if result.continuation is None:
+                        if result.status != "complete":
+                            job.failures.append(
+                                {
+                                    "target_index": job.target_index,
+                                    "domain": target.domain,
+                                    "limitation": result.limitation,
+                                }
+                            )
                         job.target_index += 1
-                job.state = (
-                    "complete_with_limitations"
-                    if any(
-                        not result.continuation and result.status != "complete"
-                        for result in job.results
-                    )
-                    else "complete"
-                )
-        except TimeoutError:
-            job.state, job.reason = "paused", "job_deadline"
+                job.state = "complete_with_limitations" if job.failures else "complete"
         except asyncio.CancelledError:
             job.state, job.reason = "cancelled", "client_cancelled"
             raise
