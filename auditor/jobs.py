@@ -166,6 +166,11 @@ class AuditJobs:
                                     "target_index": job.target_index,
                                     "domain": target.domain,
                                     "limitation": result.limitation,
+                                    "upstream_error_code": result.upstream_error_code,
+                                    "upstream_http_status": result.upstream_http_status,
+                                    "request_ids": [
+                                        str(value) for value in result.request_ids
+                                    ],
                                 }
                             )
                         job.target_index += 1

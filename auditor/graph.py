@@ -60,6 +60,8 @@ class Collection(BaseModel):
     selected_fields: list[str] = Field(default_factory=list)
     required_permissions: list[str] = Field(default_factory=list)
     request_ids: list[UUID] = Field(default_factory=list)
+    upstream_http_status: int | None = None
+    upstream_error_code: str | None = None
     pages_read: int = 0
     continuation: str | None = None
     truncated: bool = False
@@ -95,11 +97,38 @@ class GraphFailure(Exception):
         *,
         retryable=False,
         retry_after=None,
+        http_status=None,
+        error_code=None,
     ):
         super().__init__(reason)
         self.request_id = request_id
         self.retryable = retryable
         self.retry_after = retry_after
+        self.http_status = http_status
+        self.error_code = error_code
+
+
+async def graph_error_code(response):
+    if response.headers.get("content-encoding", "identity") != "identity":
+        return None
+    if response.is_stream_consumed:
+        body = response.content
+        if len(body) > 16_384:
+            return None
+    else:
+        body = bytearray()
+        async for chunk in response.aiter_raw(chunk_size=4096):
+            body.extend(chunk)
+            if len(body) > 16_384:
+                return None
+    try:
+        error = json.loads(body)
+        code = error["error"]["code"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return None
+    if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,79}", code):
+        return code
+    return None
 
 
 def correlation(value: str | None) -> UUID | None:
@@ -205,14 +234,22 @@ class Graph:
                     return json.loads(body), request_id
                 except (ValueError, RecursionError):
                     raise GraphFailure("invalid_response", request_id) from None
+            code = await graph_error_code(response)
             if status in (401, 403):
-                raise GraphFailure("permission_or_service_access_denied", request_id)
+                raise GraphFailure(
+                    "permission_or_service_access_denied",
+                    request_id,
+                    http_status=status,
+                    error_code=code,
+                )
             header = response.headers.get("retry-after")
             raise GraphFailure(
                 f"upstream_http_{status}",
                 request_id,
                 retryable=status in (429, 500, 502, 503, 504),
                 retry_after=retry_delay(header) if header else None,
+                http_status=status,
+                error_code=code,
             )
 
     async def page(self, client, url, max_bytes=MAX_PAGE_BYTES):
@@ -244,6 +281,8 @@ class Graph:
                     failure.request_id,
                     retryable=True,
                     retry_after=delay,
+                    http_status=failure.http_status,
+                    error_code=failure.error_code,
                 )
             await asyncio.sleep(delay)
 
@@ -743,6 +782,8 @@ class Graph:
             result.limitation = str(failure)
             result.retryable = failure.retryable
             result.retry_after_seconds = failure.retry_after
+            result.upstream_http_status = failure.http_status
+            result.upstream_error_code = failure.error_code
             if failure.retryable and domain is not Domain.HUNTING_SENSORS:
                 result.continuation = checkpoint(offset)
             if failure.request_id:

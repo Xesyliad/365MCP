@@ -32,6 +32,7 @@ from starlette.routing import Route
 
 from auditor.config import DirectSession
 from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
+from auditor.readiness import application_token, wait_for_readiness
 from auditor.registry import Provider
 
 TTL = 600
@@ -78,6 +79,7 @@ class Session:
     admin_token: str | None = None
     client: object | None = None
     credential_expires_at: str | None = None
+    readiness: dict | None = None
 
 
 def create_broker(
@@ -88,6 +90,7 @@ def create_broker(
     journal=None,
     make_audit_client=None,
     microsoft=MicrosoftOperations,
+    readiness_check=wait_for_readiness,
 ):
     if not re.fullmatch(r"[a-f0-9]{64}", internal_key):
         raise ValueError("Invalid broker control credential")
@@ -101,8 +104,12 @@ def create_broker(
     async def terminate(identifier, session):
         session.client = None
         token, session.admin_token = session.admin_token, None
-        if not journal or not journal.get(session.tenant, identifier):
+        record = journal.get(session.tenant, identifier) if journal else None
+        if not record:
             session.status = "cancelled"
+            return
+        if record["state"] == "cleaned":
+            session.status = "cleaned"
             return
         session.status = "cleanup_pending"
         if token:
@@ -123,6 +130,7 @@ def create_broker(
             for identifier, session in list(sessions.items()):
                 if session.expires <= time.monotonic() and session.status not in {
                     "provisioning",
+                    "checking_permissions",
                     "cancellation_requested",
                 }:
                     if session.client or session.admin_token:
@@ -145,7 +153,12 @@ def create_broker(
                 session.expires <= now
                 and not session.client
                 and not session.admin_token
-                and session.status not in {"provisioning", "cancellation_requested"}
+                and session.status
+                not in {
+                    "provisioning",
+                    "checking_permissions",
+                    "cancellation_requested",
+                }
             ):
                 del sessions[identifier]
 
@@ -173,6 +186,7 @@ def create_broker(
                 }
             ),
             "cleanup": cleanup_report(session.tenant, identifier),
+            "permission_readiness": session.readiness,
         }
 
     def cleanup_report(tenant, identifier):
@@ -323,9 +337,16 @@ def create_broker(
                 or session.expires <= time.monotonic()
             ):
                 raise ValueError("Audit lease ended")
-            return JSONResponse(
-                {"access_token": token["access_token"]}, headers=HEADERS
+            record = journal.get(session.tenant, request.path_params["session_id"])
+            roles = {
+                item["permission"]
+                for item in session.permissions
+                if item["provider"] == provider
+            }
+            access_token = application_token(
+                token["access_token"], session.tenant, record, provider, roles
             )
+            return JSONResponse({"access_token": access_token}, headers=HEADERS)
         except (ValueError, KeyError, OSError):
             return JSONResponse(
                 {"error": "audit_token_unavailable"}, status_code=503, headers=HEADERS
@@ -534,28 +555,50 @@ def create_broker(
                                     raise ValueError(
                                         "Session ended during provisioning"
                                     )
-                                audit = make_audit_client(
-                                    session.tenant, record["app_client_id"], key
-                                )
-                                for provider in {
-                                    item["provider"] for item in session.permissions
-                                }:
-                                    async with operations:
-                                        result = await asyncio.to_thread(
-                                            audit.acquire_token_for_client,
-                                            scopes=[f"{provider.audience}/.default"],
+                                session.status = "checking_permissions"
+
+                                def active():
+                                    return (
+                                        session.status == "checking_permissions"
+                                        and session.expires > time.monotonic()
+                                    )
+
+                                def publish(details):
+                                    if session.status == "checking_permissions":
+                                        session.readiness = details
+                                        record["permission_readiness"] = details
+                                        journal.put(session.tenant, identifier, record)
+
+                                try:
+                                    async with asyncio.timeout(90):
+                                        audit = await readiness_check(
+                                            session.tenant,
+                                            record,
+                                            session.permissions,
+                                            lambda: make_audit_client(
+                                                session.tenant,
+                                                record["app_client_id"],
+                                                key,
+                                            ),
+                                            active,
+                                            publish,
                                         )
-                                    if not result.get("access_token"):
-                                        raise ValueError(
-                                            "Temporary identity token unavailable"
-                                        )
-                                if (
-                                    session.status != "provisioning"
-                                    or session.expires <= time.monotonic()
-                                ):
+                                except TimeoutError:
+                                    publish(
+                                        (session.readiness or {})
+                                        | {
+                                            "state": "failed",
+                                            "reason": "permission_readiness_deadline",
+                                            "retryable": False,
+                                        }
+                                    )
+                                    raise
+                                if not active():
                                     raise ValueError(
                                         "Session ended during verification"
                                     )
+                                record["state"] = "ready"
+                                journal.put(session.tenant, identifier, record)
                                 session.client = audit
                                 session.credential_expires_at = record[
                                     "credential_expires_at"

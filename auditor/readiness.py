@@ -1,0 +1,244 @@
+"""Bounded application-token and provider readiness checks after a verified grant."""
+
+import asyncio
+import base64
+import json
+import time
+from datetime import datetime
+
+from auditor.graph import Graph
+from auditor.planning import RESOURCE_IDS
+from auditor.registry import REGISTRY, Domain, Provider
+
+BACKOFF = (1, 2, 4, 8, 16, 30)
+TEMPORARY_TOKEN_ERRORS = {"temporarily_unavailable", "server_error", "invalid_client"}
+AMBIGUOUS_DENIALS = {
+    "",
+    "accessdenied",
+    "authorization_requestdenied",
+    "forbidden",
+    "access_denied",
+}
+
+
+class ReadinessError(ValueError):
+    def __init__(self, reason, *, retryable=False, **details):
+        super().__init__(reason)
+        self.details = {"reason": reason, "retryable": retryable, **details}
+
+
+def application_token(token, tenant, record, provider, expected_roles):
+    """Check claims on tokens obtained directly from MSAL; the resource authorizes use."""
+    try:
+        if len(token) > 32_768:
+            raise ValueError
+        pieces = token.split(".")
+        if len(pieces) != 3:
+            raise ValueError
+        payload = pieces[1]
+        claims = json.loads(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))
+        )
+        if not isinstance(claims, dict):
+            raise TypeError
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        raise ReadinessError("token_claims_unavailable") from None
+
+    tenant_id = str(tenant)
+    audience = claims.get("aud")
+    app_id = record["app_client_id"]
+    issuers = {
+        f"https://sts.windows.net/{tenant_id}/",
+        f"https://login.microsoftonline.com/{tenant_id}/v2.0",
+    }
+    if (
+        claims.get("tid") != tenant_id
+        or not isinstance(claims.get("iss"), str)
+        or claims["iss"] not in issuers
+        or not isinstance(audience, str)
+        or audience.rstrip("/") not in {provider.audience, RESOURCE_IDS[provider]}
+        or claims.get("appid", claims.get("azp")) != app_id
+        or ("azp" in claims and claims["azp"] != app_id)
+        or ("appid" in claims and claims["appid"] != app_id)
+        or (record.get("principal_id") and claims.get("oid") != record["principal_id"])
+        or "scp" in claims
+    ):
+        raise ReadinessError("token_identity_or_audience_mismatch")
+    expiration, issued = claims.get("exp"), claims.get("iat")
+    if (
+        type(expiration) is not int
+        or type(issued) is not int
+        or expiration <= time.time()
+    ):
+        raise ReadinessError("token_expired_or_invalid", retryable=True)
+    if issued < datetime.fromisoformat(record["created_at"]).timestamp():
+        raise ReadinessError("token_predates_temporary_application", retryable=True)
+    raw_roles = claims.get("roles", [])
+    if not isinstance(raw_roles, list) or not all(
+        isinstance(role, str) for role in raw_roles
+    ):
+        raise ReadinessError("invalid_role_claims")
+    roles = set(raw_roles)
+    if roles - expected_roles:
+        raise ReadinessError("unexpected_token_roles")
+    if expected_roles - roles:
+        raise ReadinessError("expected_token_roles_missing", retryable=True)
+    return token
+
+
+async def probe_domain(tenant, domain, token):
+    graph = Graph(lambda: token, endpoint_token=lambda: token)
+    return await graph.collect(tenant, domain, 1, None, deadline_seconds=5)
+
+
+async def wait_for_readiness(
+    tenant,
+    record,
+    permissions,
+    create_client,
+    active,
+    publish,
+    *,
+    probe=probe_domain,
+    delays=BACKOFF,
+):
+    last_retry = None
+    for index in range(len(delays) + 1):
+        if not active():
+            raise ReadinessError("audit_session_ended")
+        attempt = index + 1
+        scope_only = []
+        verified_probes = []
+        provider = None
+        try:
+            # A fresh MSAL client with an empty token cache for every attempt.
+            audit = create_client()
+            for entry in sorted({item["provider"] for item in permissions}):
+                provider = Provider(entry)
+                required = {
+                    item["permission"]
+                    for item in permissions
+                    if item["provider"] == provider
+                }
+                response = await asyncio.to_thread(
+                    audit.acquire_token_for_client,
+                    scopes=[f"{provider.audience}/.default"],
+                )
+                raw = response.get("access_token")
+                if not raw:
+                    error = response.get("error")
+                    codes = response.get("error_codes", [])
+                    # AADSTS700016 can be observed before a new app is visible to the token endpoint.
+                    transient = error in TEMPORARY_TOKEN_ERRORS - {
+                        "invalid_client"
+                    } or (
+                        error == "invalid_client"
+                        and isinstance(codes, list)
+                        and 700016 in codes
+                    )
+                    raise ReadinessError(
+                        "application_token_not_issued", retryable=transient
+                    )
+                token = application_token(raw, tenant, record, provider, required)
+                for permission in (
+                    item for item in permissions if item["provider"] == provider
+                ):
+                    candidates = sorted(
+                        Domain(domain) for domain in permission["domains"]
+                    )
+                    eligible = [
+                        domain
+                        for domain in candidates
+                        if REGISTRY[domain].mode != "object"
+                        and not REGISTRY[domain].parent_filter
+                        and "{parent}" not in REGISTRY[domain].path
+                        and domain != Domain.HUNTING_SENSORS
+                    ]
+                    if not eligible:
+                        scope_only.extend(candidates)
+                        continue
+                    domain = eligible[0]
+                    observation = await probe(tenant, domain, token)
+                    if observation.limitation == "permission_or_service_access_denied":
+                        code = (observation.upstream_error_code or "").lower()
+                        ambiguous = (
+                            observation.upstream_http_status == 403
+                            and code in AMBIGUOUS_DENIALS
+                        )
+                        raise ReadinessError(
+                            "provider_access_not_ready"
+                            if ambiguous
+                            else "permanent_provider_denial",
+                            retryable=ambiguous,
+                            domain=domain,
+                            graph_error_code=observation.upstream_error_code,
+                            http_status=observation.upstream_http_status,
+                            request_ids=[
+                                str(value) for value in observation.request_ids
+                            ],
+                        )
+                    if observation.pages_read == 0 or observation.limitation not in {
+                        None,
+                        "result_limit",
+                        "page_limit",
+                        "output_size_limit",
+                        "projection_truncated",
+                    }:
+                        raise ReadinessError(
+                            "provider_probe_failed",
+                            retryable=observation.retryable,
+                            domain=domain,
+                            graph_error_code=observation.upstream_error_code,
+                            http_status=observation.upstream_http_status,
+                            request_ids=[
+                                str(value) for value in observation.request_ids
+                            ],
+                        )
+                    scope_only.extend(
+                        candidate for candidate in candidates if candidate != domain
+                    )
+                    verified_probes.append(
+                        {
+                            "domain": domain,
+                            "request_ids": [
+                                str(value) for value in observation.request_ids
+                            ],
+                        }
+                    )
+            if not active():
+                raise ReadinessError("audit_session_ended")
+            publish(
+                {
+                    "state": "ready",
+                    "attempt": attempt,
+                    "claims_only_domains": scope_only,
+                    "verified_probes": verified_probes,
+                    "last_retry": last_retry,
+                }
+            )
+            return audit
+        except ReadinessError as error:
+            details = error.details | {"attempt": attempt, "provider": provider}
+            retry = error.details["retryable"] and index < len(delays)
+            if not retry:
+                reason = (
+                    "readiness_retry_exhausted"
+                    if error.details["retryable"]
+                    else str(error)
+                )
+                publish(
+                    details
+                    | {
+                        "state": "failed",
+                        "reason": reason,
+                        "last_reason": str(error),
+                        "retryable": False,
+                    }
+                )
+                raise ReadinessError(reason) from None
+            last_retry = details | {
+                "state": "retrying",
+                "retry_after_seconds": delays[index],
+            }
+            publish(last_retry)
+            await asyncio.sleep(delays[index])

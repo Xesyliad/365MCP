@@ -260,7 +260,7 @@ class MicrosoftOperations:
             or len(actual["value"]) != len(grants)
         ):
             raise ValueError("Temporary identity permissions could not be verified")
-        record["state"] = "ready"
+        record["state"] = "checking_permissions"
         journal.put(tenant, session, record)
         return record, keys
 

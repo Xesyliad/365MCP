@@ -155,10 +155,36 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
                 "expires_in": 3600,
             }
 
+    import base64
+    import json
+    import time
+    from datetime import UTC, datetime
+
+    issued = int(time.time())
+    payload = base64.urlsafe_b64encode(
+        json.dumps(
+            {
+                "iss": f"https://sts.windows.net/{TENANT}/",
+                "tid": str(TENANT),
+                "aud": "https://graph.microsoft.com",
+                "appid": str(CLIENT),
+                "roles": ["Policy.Read.All"],
+                "iat": issued,
+                "exp": issued + 3600,
+            }
+        ).encode()
+    ).decode()
+    sample_token = f"synthetic.{payload}.signature"
+
+    async def readiness(_, __, ___, make, active, publish):
+        assert active()
+        publish({"state": "ready", "attempt": 1})
+        return make()
+
     class AuditIdentity:
         def acquire_token_for_client(self, scopes):
             assert scopes == ["https://graph.microsoft.com/.default"]
-            return {"access_token": "temporary-audit-token"}
+            return {"access_token": sample_token}
 
     class Microsoft:
         def __init__(self, token):
@@ -180,6 +206,7 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
                 "app_client_id": str(CLIENT),
                 "application_name": "365MCP-Audit-test",
                 "credential_expires_at": "tomorrow",
+                "created_at": datetime.fromtimestamp(issued, UTC).isoformat(),
             }
             store.put(tenant, session, record)
             return record, {"private_key": "synthetic"}
@@ -198,6 +225,7 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
             journal=journal,
             make_audit_client=lambda *_: AuditIdentity(),
             microsoft=Microsoft,
+            readiness_check=readiness,
         )
         headers = {"Authorization": f"Bearer {'a' * 64}"}
         async with httpx.AsyncClient(
@@ -237,9 +265,7 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
                 await asyncio.sleep(0.01)
             assert state["live_audit_authorized"]
             assert "broker-secret" not in str(state)
-            assert (await browser.post(tokens)).json()[
-                "access_token"
-            ] == "temporary-audit-token"
+            assert (await browser.post(tokens)).json()["access_token"] == sample_token
             closed = (await browser.delete(base)).json()
             assert (
                 closed["state"] == "cleaned" and closed["cleanup"]["state"] == "cleaned"
