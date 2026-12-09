@@ -89,3 +89,7 @@ Explicitly request `defender.hunting_sensor_presence` for `device_info_sensor_pr
 Use `secure_score.detail` with a score ID from `secure_score.history` for a larger nested control score projection. A property beyond the bound is reported as incomplete. Use `defender.antivirus_health` for runtime Microsoft Defender AV metadata and correlate `machineId` with the Defender machine record. Intune configuration describes intent and remains separate from runtime AV measurements.
 
 When enabled, `audit_history` can seal a finished job by `job_id`. Use `list`, `metadata`, `page`, `compare`, and `delete` with the authorised tenant bearer. Historical output is marked and excludes continuation tokens. Comparison requires equal collection scope, equivalent source/projection, complete inventory and properties, and no redacted fields. It returns bounded evidence differences and flags incomparable scopes. Observed differences can include provider telemetry changes.
+
+## Microsoft identity sign-in
+
+When the separate Compose broker is enabled, `manage_audit_session` accepts `tenant_id`, `action` (`start`, `status`, or `cancel`), and `session_id` for status and cancellation. Start returns a one-time browser link. Open it in the same browser that will finish the Microsoft callback. The broker retains sign-in state for up to ten minutes. Restart discards outstanding sign-ins. A status of `identity_verified` confirms the Microsoft identity callback. It does not attest to an administrator role, approve a permission manifest, or authorise live collection.

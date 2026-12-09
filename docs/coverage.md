@@ -69,3 +69,5 @@ See the [external Phase 4 acceptance prompt](acceptance-phase4.md).
 - Permission planning deduplicates selected collector roles by API resource and resolves enabled application-role IDs. It works in the existing authenticated tenant deployment and performs no provisioning.
 - Encrypted historical snapshots of completed jobs are opt-in. Comparison conservatively reports observable differences for equivalent complete projections. Incomplete scopes report unavailable comparison. This is a legacy migration increment.
 - Tenant-agnostic operation, interactive administrator sign-in, the provisioning broker, session enforcement, 24-hour certificate issuance, automated cleanup and temporary-app reporting remain outstanding. Modern Intune per-setting deployment remains an evidence gap.
+
+The optional separate Microsoft sign-in broker now supports interactive Microsoft identity verification through `manage_audit_session`. It does not provision, grant, issue audit credentials, or clean up tenant applications. The current MCP still scopes initiation to its legacy tenant bearer.

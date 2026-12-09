@@ -62,3 +62,9 @@ History is opt-in. A platform administrator provisions a dedicated private host 
 Back up ciphertext separately from the key. Restore into a private offline directory and verify with the original key and tenant partition before returning it to service. Snapshot files are immutable after sealing. Backup retention and key custody are infrastructure responsibilities. Recreating the service does not remove the external snapshot volume. A rollback to the pre-Phase-4.5 image disables historical access.
 
 Keep the existing application until an explicitly authorised test tenant has independently validated the future provisioning and cleanup workflow. Retire the legacy application only as a separately authorised Entra administrative operation. [External acceptance prompt](acceptance-phase45.md)
+
+## Microsoft sign-in broker
+
+The optional `compose.broker.yaml` starts a separate certificate-authenticated Microsoft identity broker. Configure `BROKER_RUNTIME_DIR` with private mounts for `registration.json`, `broker.key`, `broker.crt`, and `control.key`. Give only the broker container access to the certificate private key. Configure `BROKER_CONTROL_FILE` with the same internal control credential and `BROKER_PUBLIC_HOST` with the exact registered callback hostname. The auditor relays only the browser launch and callback GET routes from the existing HTTPS origin. Leave OAuth paths out of gateway access logs or redact their path and query strings. Keep the internal broker HTTP API off the public gateway.
+
+The Entra bootstrap client requires the exact Web redirect URI and matching uploaded certificate. Browser sign-in uses tenant-specific Microsoft authorization code flow with PKCE, one-time state, nonce validation and a Secure browser cookie. A successful sign-in proves identity, and grants no audit or administrative authority. Microsoft customer policy can still block sign-in. Temporary provisioning and cleanup are separate outstanding release gates.

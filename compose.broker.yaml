@@ -1,0 +1,29 @@
+services:
+  auditor:
+    environment:
+      BROKER_PUBLIC_HOST: ${BROKER_PUBLIC_HOST:?Set the registered OAuth callback hostname}
+    volumes:
+      - type: bind
+        source: ${BROKER_CONTROL_FILE:?Set the broker control credential file}
+        target: /run/auditor-broker/control.key
+        read_only: true
+        bind:
+          create_host_path: false
+  broker:
+    build: .
+    command: [uvicorn, auditor.broker:from_files, --factory, --host, 0.0.0.0, --port, "8080", --no-access-log, --no-proxy-headers, --limit-concurrency, "24", --timeout-keep-alive, "5"]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    mem_limit: 128m
+    ports:
+      - "127.0.0.1:19444:8080"
+    volumes:
+      - type: bind
+        source: ${BROKER_RUNTIME_DIR:?Set the private broker runtime directory}
+        target: /run/broker
+        read_only: true
+        bind:
+          create_host_path: false

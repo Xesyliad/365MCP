@@ -2,11 +2,14 @@ import asyncio
 import hmac
 import json
 import logging
+import os
+import re
 import time
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
 
+import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field, JsonValue
@@ -144,7 +147,88 @@ class Access:
             self.active -= 1
 
 
-def create_app(tenant: Tenant, graph: Graph, history: History | None = None):
+class OAuthIngress:
+    """Forward only browser sign-in routes over the private Compose network."""
+
+    def __init__(self, app, tenant: Tenant, public_host: str):
+        self.app = app
+        self.public_host = public_host
+        self.allowed_hosts = {
+            public_host.encode(),
+            f"{tenant.host}:{tenant.port}".encode(),
+        }
+        self.slots = asyncio.Semaphore(4)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] != "http" or not (
+            path == "/oauth/callback"
+            or re.fullmatch(r"/oauth/start/[0-9a-f-]{36}/[A-Za-z0-9_-]{43}", path)
+        ):
+            await self.app(scope, receive, send)
+            return
+        headers = scope["headers"]
+        hosts = [value for name, value in headers if name == b"host"]
+        cookies = [value for name, value in headers if name == b"cookie"]
+        query = scope["query_string"]
+        if (
+            len(hosts) != 1
+            or hosts[0] not in self.allowed_hosts
+            or scope["method"] != "GET"
+            or len(query) > 8192
+            or len(cookies) > 1
+            or sum(map(len, cookies)) > 4096
+            or (path != "/oauth/callback" and query)
+        ):
+            await Response(status_code=400)(scope, receive, send)
+            return
+        if self.slots.locked():
+            await Response(status_code=429, headers={"Retry-After": "2"})(
+                scope, receive, send
+            )
+            return
+        try:
+            async with (
+                self.slots,
+                httpx.AsyncClient(
+                    trust_env=False,
+                    follow_redirects=False,
+                    timeout=20,
+                ) as client,
+            ):
+                url = httpx.URL(f"http://broker:8080{path}").copy_with(query=query)
+                forwarded = [(b"host", self.public_host.encode())]
+                if cookies:
+                    forwarded.append((b"cookie", cookies[0]))
+                reply = await client.get(url, headers=forwarded)
+            allowed = {
+                "location",
+                "set-cookie",
+                "cache-control",
+                "referrer-policy",
+                "content-type",
+            }
+            response = Response(
+                reply.content,
+                status_code=reply.status_code,
+                headers={
+                    name: value
+                    for name, value in reply.headers.items()
+                    if name in allowed
+                },
+            )
+        except (httpx.HTTPError, ValueError):
+            response = Response(status_code=503, headers={"Cache-Control": "no-store"})
+        await response(scope, receive, send)
+
+
+def create_app(
+    tenant: Tenant,
+    graph: Graph,
+    history: History | None = None,
+    broker_key: str | None = None,
+    broker_public_host: str | None = None,
+):
     jobs = AuditJobs(graph, tenant.job_retention_seconds)
     host = f"{tenant.host}:{tenant.port}"
     mcp = FastMCP(
@@ -498,6 +582,36 @@ def create_app(tenant: Tenant, graph: Graph, history: History | None = None):
             ],
         }
 
+    if broker_key is not None:
+
+        @mcp.tool()
+        async def manage_audit_session(
+            tenant_id: UUID,
+            action: Literal["start", "status", "cancel"],
+            session_id: UUID | None = None,
+        ) -> dict[str, JsonValue]:
+            """Start or manage a Microsoft sign-in session. Identity verification alone grants no live audit access."""
+            authorize(tenant_id)
+            if (action == "start") != (session_id is None):
+                raise ValueError(
+                    "Start takes no session ID. Status and cancel require a session ID."
+                )
+            url = f"http://broker:8080/internal/{tenant_id}/sessions"
+            if session_id:
+                url = f"{url}/{session_id}"
+            method = {"start": "POST", "status": "GET", "cancel": "DELETE"}[action]
+            try:
+                async with httpx.AsyncClient(
+                    trust_env=False, follow_redirects=False, timeout=4
+                ) as client:
+                    response = await client.request(
+                        method, url, headers={"Authorization": f"Bearer {broker_key}"}
+                    )
+                    response.raise_for_status()
+                    return response.json()
+            except (httpx.HTTPError, ValueError):
+                raise ValueError("Broker or sign-in session unavailable") from None
+
     @mcp.tool()
     async def plan_audit(
         tenant_id: UUID,
@@ -659,7 +773,12 @@ def create_app(tenant: Tenant, graph: Graph, history: History | None = None):
             control, result, dependency, credential_max_days or 730
         )
 
-    return Access(mcp.streamable_http_app(), tenant)
+    app = Access(mcp.streamable_http_app(), tenant)
+    return (
+        OAuthIngress(app, tenant, broker_public_host)
+        if broker_key and broker_public_host
+        else app
+    )
 
 
 def from_files():
@@ -669,6 +788,17 @@ def from_files():
     try:
         tenant = Tenant.model_validate_json((root / "tenant.json").read_bytes())
         token = CertificateToken(tenant, root / "entra.key", root / "entra.crt")
+        control_path = Path("/run/auditor-broker/control.key")
+        broker_key = (
+            control_path.read_text().strip() if control_path.is_file() else None
+        )
+        broker_public_host = os.environ.get("BROKER_PUBLIC_HOST")
+        if broker_key and (
+            not re.fullmatch(r"[a-f0-9]{64}", broker_key)
+            or not broker_public_host
+            or not re.fullmatch(r"[a-z0-9.-]{1,253}", broker_public_host)
+        ):
+            raise ValueError("Invalid broker frontend configuration")
         evidence_root = Path("/run/auditor-history")
         history = (
             History(
@@ -684,5 +814,9 @@ def from_files():
             "Invalid or missing tenant deployment configuration"
         ) from None
     return create_app(
-        tenant, Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT)), history
+        tenant,
+        Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT)),
+        history,
+        broker_key,
+        broker_public_host,
     )
