@@ -9,3 +9,11 @@ Configured settings are the initial evidence layer. Assigned scope, deployment s
 Versioned control IDs and a list of benchmark mappings support a future many-to-many crosswalk. Benchmark labels, technical evidence and business-approved exceptions have separate roles. The initial controls assert specific configured properties. Scope resolution and effectiveness require independent evidence.
 
 TLS terminates in Uvicorn on a dedicated port. A future secure tunnel or authentication gateway can connect to the same tenant-specific MCP entry point with an explicit host and credential. The current LAN deployment uses pre-shared bearer authentication.
+
+## Phase 2 collection and analysis
+
+The registry now defines list, singleton, expanded-collection and fixed-template object operations. It owns the application permission, API version, static query, parent requirements and field allowlists. The projection layer bounds strings, arrays and serialized output and retains credential metadata fields explicitly. References and control rules build on the same Graph reader and evidence schema. Static targeting observations preserve inclusion and exclusion context. Runtime enforcement requires sign-in evidence and Microsoft evaluation semantics outside this milestone.
+
+Live pagination state holds at most 128 opaque continuations per tenant process for up to five minutes of validity. Each carries an upstream URL and offset bound to the exact tenant, collector, parent, filter and projection scope. Graph continuation URLs must match the original Microsoft host, route and server-controlled query. Continuations are lost on restart. Evidence remains live and unpersisted.
+
+The legacy per-user MFA setting uses an isolated Microsoft Graph beta reader with method-specific scope and the same safety boundaries as v1.0. This endpoint can change independently of the stable collectors.

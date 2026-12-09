@@ -177,7 +177,7 @@ def test_streamable_http_authorization_and_tool_validation():
                 },
             )
             assert result["isError"]
-            assert len((await rpc("tools/list", {}))["tools"]) == 4
+            assert len((await rpc("tools/list", {}))["tools"]) == 7
 
     asyncio.run(run())
 

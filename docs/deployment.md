@@ -33,3 +33,14 @@
 6. Connect an MCP Streamable HTTP client to `https://<host>:<port>/mcp` with `Authorization: Bearer <token>` configured through its secret store. Initialize the session and run `discover_tenant`, `get_audit_coverage` and a limited `get_configuration` for each approved collector. Verify tenant ID and collection status. Keep evidence out of Git and operational logs.
 
 For planned Entra certificate rotation, upload a new certificate while the old one is valid. Replace the key and public certificate together and recreate just the selected tenant service. Verify an authenticated Graph collection with the new key, then remove the old certificate in Entra. Recreate the service on a TLS or bearer change as well.
+
+## Phase 2 upgrade
+
+Use the same Compose project name, environment file and mounted tenant directory. The new image accepts the existing TLS, bearer, Entra certificate and tenant JSON.
+
+```sh
+docker compose --env-file /etc/365mcp/tenant1.env -p 365mcp-tenant1 config --quiet
+docker compose --env-file /etc/365mcp/tenant1.env -p 365mcp-tenant1 up -d --build
+```
+
+Confirm authentication and compatibility first with an existing Conditional Access and Intune query. Then validate each approved Entra permission through a targeted collector. A running container can expose discovery and metadata even when Graph permissions for a collector are missing. Review the [permission matrix](permissions.md) before changing app grants. Use the [external acceptance prompt](acceptance.md) for read-only checks.

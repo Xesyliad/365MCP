@@ -1,13 +1,19 @@
 import asyncio
 import json
+import re
+import secrets
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import Literal
 from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, Field, JsonValue
 
+from auditor.projection import IDENTIFIER, MAX_FIELDS_BYTES, configured
 from auditor.registry import REGISTRY, Domain
 
 GRAPH = "https://graph.microsoft.com"
@@ -16,10 +22,13 @@ MAX_PAGES = 6
 
 
 class Evidence(BaseModel):
-    object_id: UUID
+    object_id: str
     request_id: UUID | None
     collected_at: datetime
     configured: dict[str, JsonValue]
+    property_states: dict[str, str] = Field(default_factory=dict)
+    truncated_fields: list[str] = Field(default_factory=list)
+    untrusted_text: Literal[True] = True
 
 
 class Collection(BaseModel):
@@ -27,17 +36,40 @@ class Collection(BaseModel):
     domain: Domain
     workload: str
     source: str
-    api_version: Literal["v1.0"] = "v1.0"
+    api_version: Literal["v1.0", "beta"] = "v1.0"
     required_permission: str
     started_at: datetime
     freshness: Literal["live"] = "live"
     status: Literal["complete", "partial", "unavailable"] = "unavailable"
     limitation: str | None = None
+    schema_version: Literal["2.0"] = "2.0"
+    completed_at: datetime | None = None
+    projection: Literal["default", "summary", "selected"] = "default"
+    selected_fields: list[str] = Field(default_factory=list)
+    required_permissions: list[str] = Field(default_factory=list)
+    request_ids: list[UUID] = Field(default_factory=list)
+    pages_read: int = 0
+    continuation: str | None = None
+    truncated: bool = False
+    error: str | None = None
+    evidence_state: str = "unknown"
+    licensing_and_access_notes: list[str] = Field(default_factory=list)
+    unresolved_references: list[dict[str, JsonValue]] = Field(default_factory=list)
     evidence: list[Evidence] = Field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Cursor:
+    scope: tuple
+    url: httpx.URL
+    offset: int
+    expires: float
+
+
 class GraphFailure(Exception):
-    pass
+    def __init__(self, reason: str, request_id: UUID | None = None):
+        super().__init__(reason)
+        self.request_id = request_id
 
 
 def correlation(value: str | None) -> UUID | None:
@@ -47,7 +79,9 @@ def correlation(value: str | None) -> UUID | None:
         return None
 
 
-def next_url(value: object, path: str) -> httpx.URL:
+def next_url(
+    value: object, path: str, static_query: dict[str, str] | None = None
+) -> httpx.URL:
     if not isinstance(value, str) or len(value) > 8192:
         raise GraphFailure("invalid_continuation")
     try:
@@ -72,7 +106,12 @@ def next_url(value: object, path: str) -> httpx.URL:
         raise GraphFailure("invalid_continuation")
     # Cursor query is opaque but must not be able to expand the selected resource.
     keys = list(url.params.multi_items())
-    safe = {"$skiptoken", "$skip", "$top"}
+    static_query = static_query or {}
+    safe = {"$skiptoken", "$skip", "$top"} | static_query.keys()
+    if any(key in static_query and val != static_query[key] for key, val in keys):
+        raise GraphFailure("invalid_continuation")
+    if any(key not in url.params for key in static_query):
+        raise GraphFailure("invalid_continuation")
     if any(key not in safe for key, _ in keys) or len({key for key, _ in keys}) != len(
         keys
     ):
@@ -80,58 +119,11 @@ def next_url(value: object, path: str) -> httpx.URL:
     return url
 
 
-def projection(domain: Domain, item: dict) -> dict:
-    settings = {}
-    if domain is Domain.CONDITIONAL_ACCESS:
-        state = item.get("state")
-        if state in ("enabled", "disabled", "enabledForReportingButNotEnforced"):
-            settings["state"] = state
-        grants = item.get("grantControls")
-        if isinstance(grants, dict):
-            controls = grants.get("builtInControls")
-            if isinstance(controls, list):
-                settings["builtInControls"] = [
-                    control
-                    for control in controls
-                    if control
-                    in (
-                        "block",
-                        "mfa",
-                        "compliantDevice",
-                        "domainJoinedDevice",
-                        "approvedApplication",
-                        "compliantApplication",
-                        "passwordChange",
-                    )
-                ]
-        conditions = item.get("conditions")
-        users = conditions.get("users") if isinstance(conditions, dict) else None
-        if isinstance(users, dict):
-            for field in (
-                "includeGroups",
-                "excludeGroups",
-                "includeRoles",
-                "excludeRoles",
-            ):
-                values = users.get(field)
-                if isinstance(values, list):
-                    settings[field] = [
-                        str(identifier)
-                        for value in values[:100]
-                        if isinstance(value, str) and (identifier := correlation(value))
-                    ]
-    elif (
-        domain is Domain.DEVICE_COMPLIANCE
-        and type(item.get("passwordRequired")) is bool
-    ):
-        settings["passwordRequired"] = item["passwordRequired"]
-    return settings
-
-
 class Graph:
     def __init__(self, token: Callable[[], str], transport=None):
         self.token = token
         self.transport = transport
+        self.cursors: dict[str, Cursor] = {}
         self.token_task: asyncio.Task[str] | None = None
 
     async def token_for_collection(self) -> str:
@@ -142,6 +134,7 @@ class Graph:
     async def page(self, client, url):
         for attempt in range(3):
             async with client.stream("GET", url) as response:
+                request_id = correlation(response.headers.get("request-id"))
                 if response.status_code == 200:
                     if (
                         response.headers.get("content-encoding", "identity")
@@ -154,40 +147,154 @@ class Graph:
                         if len(body) > MAX_PAGE_BYTES:
                             raise GraphFailure("page_size_limit")
                     try:
-                        return json.loads(body), correlation(
-                            response.headers.get("request-id")
-                        )
+                        return json.loads(body), request_id
                     except (ValueError, RecursionError):
                         raise GraphFailure("invalid_response") from None
                 if response.status_code in (401, 403):
-                    raise GraphFailure("permission_or_service_access_denied")
+                    raise GraphFailure(
+                        "permission_or_service_access_denied", request_id
+                    )
                 if response.status_code not in (429, 502, 503, 504) or attempt == 2:
-                    raise GraphFailure(f"upstream_http_{response.status_code}")
-                retry = response.headers.get("retry-after", str(2**attempt))
-                if (
-                    not retry.isascii()
-                    or not retry.isdecimal()
-                    or len(retry) > 2
-                    or int(retry) > 5
-                ):
-                    raise GraphFailure("upstream_retry_deferred")
-            await asyncio.sleep(int(retry))
+                    raise GraphFailure(
+                        f"upstream_http_{response.status_code}", request_id
+                    )
+                retry = retry_delay(
+                    response.headers.get("retry-after", str(2**attempt))
+                )
+                if retry is None or retry > 5:
+                    raise GraphFailure("upstream_retry_deferred", request_id)
+            await asyncio.sleep(retry)
+
+    def save_cursor(self, scope, url, offset):
+        if len(self.cursors) >= 128:
+            del self.cursors[next(iter(self.cursors))]
+        value = secrets.token_urlsafe(24)
+        self.cursors[value] = Cursor(scope, url, offset, time.monotonic() + 300)
+        return value
 
     async def collect(
-        self, tenant: UUID, domain: Domain, limit: int, object_id: UUID | None
-    ):
+        self,
+        tenant: UUID,
+        domain: Domain,
+        limit: int,
+        object_id: UUID | str | None,
+        *,
+        parent_id: str | None = None,
+        continuation: str | None = None,
+        match_field: Literal["appId", "templateId"] | None = None,
+        app_role_ids: tuple[str, ...] = (),
+        summary: bool = False,
+        selected_fields: tuple[str, ...] = (),
+    ) -> Collection:
         collector = REGISTRY[domain]
+        lookup = str(object_id) if object_id is not None else None
+        path = collector.path
+        needs_parent = "{parent}" in path or bool(collector.parent_filter)
+        if needs_parent != (parent_id is not None):
+            raise ValueError(
+                "This collector requires a parent ID"
+                if needs_parent
+                else "This collector takes no parent ID"
+            )
+        if parent_id is not None:
+            if not re.fullmatch(IDENTIFIER, parent_id):
+                raise ValueError("Invalid parent ID")
+            path = path.replace("{parent}", parent_id)
+        if collector.parent_filter and correlation(parent_id) is None:
+            raise ValueError("This collector requires a parent UUID")
+        if collector.mode == "object":
+            if not lookup or correlation(lookup) is None:
+                raise ValueError("This collector requires an object UUID")
+            path = path.replace("{object}", lookup)
+        query = {}
+        if collector.select:
+            query["$select"] = "id," + collector.select.replace(" ", ",")
+        if collector.parent_filter:
+            query["$filter"] = f"{collector.parent_filter} eq '{parent_id}'"
+        if collector.query_filter:
+            query["$filter"] = collector.query_filter
+        if match_field:
+            if (
+                not lookup
+                or correlation(lookup) is None
+                or match_field not in collector.fields.split()
+            ):
+                raise ValueError("Invalid directory reference")
+            query["$filter"] = f"{match_field} eq '{lookup}'"
+        if selected_fields and (
+            summary or set(selected_fields) - set(collector.fields.split())
+        ):
+            raise ValueError(
+                "Selected fields must belong to the collector and use the default projection"
+            )
         result = Collection(
             tenant_id=tenant,
             domain=domain,
             workload=collector.workload,
-            source=f"{GRAPH}{collector.path}",
+            source=f"{GRAPH}{path}",
+            api_version=collector.version,
             required_permission=collector.permission,
+            projection="selected"
+            if selected_fields
+            else "summary"
+            if summary
+            else "default",
+            selected_fields=list(selected_fields),
+            required_permissions=[collector.permission],
             started_at=datetime.now(UTC),
+            licensing_and_access_notes=[collector.limitation]
+            if collector.limitation
+            else [],
         )
-        url = httpx.URL(result.source)
+        scope = (
+            tenant,
+            domain,
+            lookup,
+            parent_id,
+            match_field,
+            app_role_ids,
+            summary,
+            selected_fields,
+        )
+        fields = (
+            " ".join(
+                field
+                for field in collector.fields.split()
+                if field
+                in {
+                    "displayName",
+                    "state",
+                    "appId",
+                    "accountEnabled",
+                    "@odata.type",
+                    "isEnabled",
+                    "roleDefinitionId",
+                    "principalId",
+                    "tenantId",
+                    "assignmentType",
+                }
+            )
+            if summary
+            else collector.fields
+        )
+        if selected_fields:
+            fields = " ".join(selected_fields)
+        if collector.select and (summary or selected_fields):
+            allowed = [
+                field for field in fields.split() if field in collector.select.split()
+            ]
+            if match_field and match_field not in allowed:
+                allowed.append(match_field)
+            query["$select"] = ",".join(["id", *allowed])
+        url = httpx.URL(result.source, params=query)
+        offset = 0
+        if continuation:
+            cursor = self.cursors.get(continuation)
+            if not cursor or cursor.scope != scope or cursor.expires < time.monotonic():
+                raise ValueError("Invalid or expired continuation")
+            url, offset = cursor.url, cursor.offset
+        byte_budget = 100_000
         seen = set()
-        pages_read = 0
         try:
             async with asyncio.timeout(30):
                 try:
@@ -204,48 +311,160 @@ class Graph:
                         "Accept-Encoding": "identity",
                     },
                 ) as client:
-                    for _ in range(MAX_PAGES):
+                    for page_number in range(MAX_PAGES):
                         if url in seen:
                             raise GraphFailure("continuation_cycle")
                         seen.add(url)
                         page, request_id = await self.page(client, url)
-                        if not isinstance(page, dict) or not isinstance(
-                            page.get("value"), list
-                        ):
+                        if request_id:
+                            result.request_ids.append(request_id)
+                        if not isinstance(page, dict):
                             raise GraphFailure("invalid_response")
-                        pages_read += 1
-                        for item in page["value"]:
-                            if not isinstance(item, dict) or not isinstance(
-                                item.get("id"), str
+                        rows = (
+                            page.get(collector.collection_property)
+                            if collector.mode == "list"
+                            else [page]
+                        )
+                        if not isinstance(rows, list):
+                            raise GraphFailure("invalid_response")
+                        result.pages_read += 1
+                        for index in range(offset, len(rows)):
+                            item = rows[index]
+                            if not isinstance(item, dict):
+                                raise GraphFailure("invalid_response")
+                            identifier = item.get("id", item.get("tenantId"))
+                            if not identifier and collector.mode == "object":
+                                identifier = lookup
+                            if not identifier and collector.mode == "singleton":
+                                identifier = domain.value
+                            if not isinstance(identifier, str) or not re.fullmatch(
+                                IDENTIFIER, identifier
                             ):
                                 raise GraphFailure("invalid_object_id")
-                            identifier = correlation(item["id"])
-                            if identifier is None:
-                                raise GraphFailure("invalid_object_id")
-                            if object_id is not None and identifier != object_id:
+                            key = item.get(match_field) if match_field else identifier
+                            if lookup is not None and not identifiers_match(
+                                key, lookup
+                            ):
                                 continue
-                            if len(result.evidence) == limit:
-                                raise GraphFailure("result_limit")
-                            result.evidence.append(
-                                Evidence(
-                                    object_id=identifier,
-                                    request_id=request_id,
-                                    collected_at=datetime.now(UTC),
-                                    configured=projection(domain, item),
-                                )
+                            if app_role_ids and isinstance(item.get("appRoles"), list):
+                                item = item | {
+                                    "appRoles": [
+                                        role
+                                        for role in item["appRoles"]
+                                        if isinstance(role, dict)
+                                        and role.get("id") in app_role_ids
+                                    ]
+                                }
+                                item.pop("oauth2PermissionScopes", None)
+                            settings, truncated = configured(domain, item, fields)
+                            if len(json.dumps(settings)) > MAX_FIELDS_BYTES:
+                                truncated.update(settings)
+                                settings = {}
+                            evidence = Evidence(
+                                object_id=identifier,
+                                request_id=request_id,
+                                collected_at=datetime.now(UTC),
+                                configured=settings,
+                                truncated_fields=sorted(truncated),
+                                property_states={
+                                    field: (
+                                        "partially_collected"
+                                        if field in truncated
+                                        else "unknown"
+                                        if settings.get(field) is None
+                                        else "configured"
+                                    )
+                                    for field in fields.split()
+                                },
                             )
-                            if object_id is not None:
-                                result.status = "complete"
-                                return result
-                        continuation = page.get("@odata.nextLink")
-                        if continuation is None:
-                            result.status = "complete"
-                            return result
-                        url = next_url(continuation, collector.path)
-                    raise GraphFailure("page_limit")
+                            size = len(evidence.model_dump_json().encode())
+                            if len(result.evidence) == limit or size > byte_budget:
+                                result.continuation = self.save_cursor(
+                                    scope, url, index
+                                )
+                                raise GraphFailure(
+                                    "result_limit"
+                                    if len(result.evidence) == limit
+                                    else "output_size_limit"
+                                )
+                            result.evidence.append(evidence)
+                            byte_budget -= size
+                            if truncated:
+                                result.truncated = True
+                            if lookup is not None:
+                                break
+                        link_key = (
+                            "@odata.nextLink"
+                            if collector.collection_property == "value"
+                            else f"{collector.collection_property}@odata.nextLink"
+                        )
+                        following = (
+                            page.get(link_key) if collector.mode == "list" else None
+                        )
+                        if following is None or (
+                            lookup is not None and result.evidence
+                        ):
+                            result.status = (
+                                "partial" if result.truncated else "complete"
+                            )
+                            result.limitation = (
+                                "projection_truncated" if result.truncated else None
+                            )
+                            result.evidence_state = (
+                                "partially_collected"
+                                if result.truncated
+                                else "configured"
+                                if result.evidence
+                                else "unknown"
+                            )
+                            break
+                        offset = 0
+                        if collector.collection_property != "value":
+                            raise GraphFailure("expanded_collection_incomplete")
+                        url = next_url(following, path, query)
+                        if page_number == MAX_PAGES - 1:
+                            if url in seen:
+                                raise GraphFailure("continuation_cycle")
+                            result.continuation = self.save_cursor(scope, url, 0)
+                            raise GraphFailure("page_limit")
         except (TimeoutError, httpx.HTTPError):
             result.limitation = "upstream_transport_failure"
         except GraphFailure as failure:
             result.limitation = str(failure)
-        result.status = "partial" if result.evidence or pages_read else "unavailable"
+            if failure.request_id:
+                result.request_ids.append(failure.request_id)
+        if result.limitation and result.status != "partial":
+            result.status = (
+                "partial" if result.evidence or result.pages_read else "unavailable"
+            )
+            result.error = result.limitation if not result.continuation else None
+            result.evidence_state = (
+                "permission_denied"
+                if result.limitation == "permission_or_service_access_denied"
+                else "partially_collected"
+                if result.status == "partial"
+                else "unknown"
+            )
+        result.truncated |= result.continuation is not None
+        result.completed_at = datetime.now(UTC)
         return result
+
+
+def retry_delay(value: str) -> float | None:
+    if value.isascii() and value.isdecimal() and len(value) <= 8:
+        return int(value)
+    try:
+        retry_at = parsedate_to_datetime(value)
+        return max(0, (retry_at - datetime.now(UTC)).total_seconds())
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def identifiers_match(key: object, lookup: str) -> bool:
+    if key == lookup:
+        return True
+    return (
+        isinstance(key, str)
+        and correlation(key) is not None
+        and correlation(key) == correlation(lookup)
+    )
