@@ -156,10 +156,12 @@ def bounded(value, fields, truncated, redacted, path):
         if not fields or len(path) >= 24:
             truncated.add(key)
             return None
-        if (key in SETTING_INSTANCE.split() or key == "settingInstance") and (
-            set(value) - set(fields.split())
-        ):
-            truncated.add(key)
+        if key in SETTING_INSTANCE.split() or key == "settingInstance":
+            allowed = set(fields.split())
+            if any(
+                name not in allowed and data is not None for name, data in value.items()
+            ):
+                truncated.add(key)
         return project(value, fields, truncated, redacted, path)
     if isinstance(value, list):
         if len(value) > MAX_VALUES or any(

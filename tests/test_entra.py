@@ -410,11 +410,13 @@ def test_intune_settings_preserve_nested_choices_and_withhold_secret_values():
                     "id": str(POLICY),
                     "settingInstance": {
                         "settingDefinitionId": "synthetic_parent",
+                        "auditRuleInformation": None,
                         "choiceSettingValue": {
                             "value": "synthetic_parent_enabled",
                             "children": [
                                 {
                                     "settingDefinitionId": "synthetic_child",
+                                    "auditRuleInformation": None,
                                     "simpleSettingValue": {
                                         "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
                                         "value": 5,
