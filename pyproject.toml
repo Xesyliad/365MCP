@@ -1,0 +1,15 @@
+[project]
+name = "365mcp"
+version = "0.1.0"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "httpx>=0.28,<0.29",
+    "mcp>=1.27,<2",
+    "msal>=1.35,<2",
+    "pydantic>=2.12,<3",
+    "requests>=2.32,<3",
+    "uvicorn>=0.40,<1",
+]
+
+[dependency-groups]
+dev = ["pip-audit>=2.9,<3", "pytest>=9,<10", "ruff>=0.15,<1"]

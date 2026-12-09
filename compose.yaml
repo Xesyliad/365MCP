@@ -1,0 +1,18 @@
+services:
+  auditor:
+    build: .
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 64
+    mem_limit: 256m
+    ports:
+      - "${BIND_IP:-127.0.0.1}:${MCP_PORT:-19443}:8443"
+    volumes:
+      - type: bind
+        source: ${TENANT_DIR:?Set TENANT_DIR for this tenant}
+        target: /run/auditor
+        read_only: true
+        bind:
+          create_host_path: false

@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+secrets/
+*.key
+*.crt
+*.cer
+*.pem
+*.pfx
+*.p12
+tenant.json

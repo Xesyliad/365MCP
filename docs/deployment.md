@@ -1,0 +1,35 @@
+# Deployment and first tenant onboarding
+
+1. Confirm approval for the target tenant and its application permissions. In the Microsoft Entra admin center, open **App registrations → New registration**. Choose **Accounts in this organizational directory only**, leave the redirect URI empty and register. Record the **Directory (tenant) ID** and **Application (client) ID**.
+2. Generate an RSA certificate in a protected working directory outside the repository. Upload only the public certificate under **Certificates & secrets → Certificates → Upload certificate**.
+
+   ```sh
+   umask 077
+   openssl req -x509 -newkey rsa:3072 -sha256 -noenc -days 365 \
+     -subj '/CN=365MCP Tenant Reader' -keyout entra.key -out entra.crt
+   openssl rand -hex 32
+   ```
+
+3. Under **API permissions → Add a permission → Microsoft Graph → Application permissions**, add only `Policy.Read.All` and `DeviceManagementConfiguration.Read.All` for the full milestone. Grant tenant administrator consent and review the resulting permissions. Use only the first permission for an Entra-only deployment.
+4. Create a protected per-tenant directory outside the source tree with `entra.key`, `entra.crt`, `tls.crt` and `tls.key`. The TLS certificate must include the MCP hostname or IP in its SAN and be trusted by the client. Set the directory to mode 0750 and sensitive files to mode 0440 with ownership `root:65532` for rootful Compose without user namespace remapping. For remapped Docker, use the mapped group. Create `tenant.json` in that directory with the same ownership and mode.
+
+   ```json
+   {
+     "tenant_id": "00000000-0000-0000-0000-000000000001",
+     "client_id": "00000000-0000-0000-0000-000000000002",
+     "host": "127.0.0.1",
+     "port": 19443,
+     "bearer": "<paste the 64 lowercase hex characters>"
+   }
+   ```
+
+5. Copy `.env.example` to a protected environment file outside the source tree. Set `TENANT_DIR` to the dedicated directory. For LAN clients, use `BIND_IP=10.0.0.11` and set `host` in tenant.json to that address or a private DNS name resolving to it. Match `MCP_PORT` to `port`. Verify private routing and ingress restrictions before starting a LAN listener. Use a distinct Compose project and port for each tenant.
+
+   ```sh
+   docker compose --env-file /secure/path/tenant.env -p 365mcp-tenant1 config --quiet
+   docker compose --env-file /secure/path/tenant.env -p 365mcp-tenant1 up -d --build
+   ```
+
+6. Connect an MCP Streamable HTTP client to `https://<host>:<port>/mcp` with `Authorization: Bearer <token>` configured through its secret store. Initialize the session and run `discover_tenant`, `get_audit_coverage` and a limited `get_configuration` for each approved collector. Verify tenant ID and collection status. Keep evidence out of Git and operational logs.
+
+For planned Entra certificate rotation, upload a new certificate while the old one is valid. Replace the key and public certificate together and recreate just the selected tenant service. Verify an authenticated Graph collection with the new key, then remove the old certificate in Entra. Recreate the service on a TLS or bearer change as well.
