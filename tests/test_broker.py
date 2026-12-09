@@ -62,8 +62,12 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
                 await client.get(f"/internal/{OTHER}/sessions/{session_id}")
             ).status_code == 404
             launch = urlsplit(started["authorization_url"]).path
-            response = await client.get(launch)
-            assert response.status_code == 303 and COOKIE in response.cookies
+            assert (await client.head(launch)).status_code == 200
+            assert (await client.get(launch)).status_code == 200
+            response = await client.post(launch)
+            assert response.status_code == 303 and any(
+                name.startswith(COOKIE) for name in response.cookies
+            )
             assert (await client.get(launch)).status_code == 404
             prefix = "/oauth/callback?state=synthetic-state&code="
             assert (
@@ -80,12 +84,54 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
             assert verified.json()["live_audit_authorized"] is False
             assert "must-stay-private" not in verified.text
             second = (await client.post(endpoint)).json()
-            await client.get(urlsplit(second["authorization_url"]).path)
+            await client.post(urlsplit(second["authorization_url"]).path)
             issued_tenant = OTHER
             assert (await client.get(prefix + "wrong-tenant")).status_code == 400
             assert (await client.get(f"{endpoint}/{second['session_id']}")).json()[
                 "state"
             ] == "failed"
             assert (await client.delete(status)).json()["state"] == "cancelled"
+
+    asyncio.run(run())
+
+
+def test_concurrent_sessions_have_independent_launches_and_expire(monkeypatch):
+    from types import SimpleNamespace
+
+    import auditor.broker as broker_module
+
+    now = [1000]
+    monkeypatch.setattr(
+        broker_module, "time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+
+    class Microsoft:
+        def initiate_auth_code_flow(self, *_args, **_kwargs):
+            return {
+                "state": "synthetic",
+                "auth_uri": "https://login.microsoftonline.com/example",
+            }
+
+    async def run():
+        app = create_broker(REGISTRATION, KEY, lambda tenant: Microsoft())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://audit.example.invalid",
+            headers={"Authorization": f"Bearer {KEY}"},
+        ) as client:
+            endpoint = f"/internal/{TENANT}/sessions"
+            first, second = await asyncio.gather(
+                client.post(endpoint), client.post(endpoint)
+            )
+            assert first.json()["session_id"] != second.json()["session_id"]
+            first_launch = urlsplit(first.json()["authorization_url"]).path
+            second_launch = urlsplit(second.json()["authorization_url"]).path
+            assert (await client.post(first_launch)).status_code == 303
+            assert (await client.get(second_launch)).status_code == 200
+            now[0] += broker_module.TTL + 1
+            assert (await client.post(second_launch)).status_code == 404
+            assert (
+                await client.get(endpoint + "/" + first.json()["session_id"])
+            ).status_code == 404
 
     asyncio.run(run())

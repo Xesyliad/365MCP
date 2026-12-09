@@ -44,11 +44,14 @@ class AuditJob:
     reason: str | None = None
     resume_after: float = 0
     task: asyncio.Task | None = None
+    access_mode: str = "legacy_tenant"
+    cleanup: dict | None = None
 
 
 class AuditJobs:
-    def __init__(self, graph: Graph, retention_seconds: int = 600):
+    def __init__(self, graph: Graph, retention_seconds: int = 600, on_finish=None):
         self.graph = graph
+        self.on_finish = on_finish
         self.retention_seconds = retention_seconds
         self.jobs: dict[UUID, AuditJob] = {}
         self.active = asyncio.Semaphore(1)
@@ -63,6 +66,8 @@ class AuditJobs:
         page_budget: int,
         active_seconds: int,
     ) -> UUID:
+        if self.on_finish and self.jobs:
+            raise ValueError("Interactive sessions allow one audit job")
         for target in targets:
             collector = REGISTRY[target.domain]
             needs_parent = "{parent}" in collector.path or bool(collector.parent_filter)
@@ -86,6 +91,8 @@ class AuditJobs:
             active_seconds,
             time.monotonic() + self.retention_seconds,
         )
+        if self.on_finish:
+            job.access_mode = "interactive_session"
         self.jobs[job_id] = job
         job.task = asyncio.create_task(self.run(job))
         return job_id
@@ -168,6 +175,19 @@ class AuditJobs:
             raise
         except ValueError:
             job.state, job.reason = "incomplete", "invalid_or_expired_collection_scope"
+        finally:
+            if self.on_finish and job.state in {
+                "complete",
+                "complete_with_limitations",
+                "incomplete",
+                "cancelled",
+                "expired",
+            }:
+                try:
+                    status = await self.on_finish()
+                    job.cleanup = status.get("cleanup")
+                except ValueError:
+                    pass  # The broker also closes the lease when its independent deadline expires.
 
     def cancel(self, job: AuditJob):
         if job.task and not job.task.done():

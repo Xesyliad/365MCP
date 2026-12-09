@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import time
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Literal
 from uuid import UUID
@@ -36,7 +37,9 @@ from auditor.jobs import (
     JobProfile,
     JobTarget,
 )
+from auditor.lease import AuditLease
 from auditor.planning import permission_manifest
+from auditor.provisioning import plan as catalogue_plan
 from auditor.references import (
     ObjectID,
     Reference,
@@ -174,7 +177,8 @@ class OAuthIngress:
         if (
             len(hosts) != 1
             or hosts[0] not in self.allowed_hosts
-            or scope["method"] != "GET"
+            or scope["method"]
+            not in ({"GET"} if path == "/oauth/callback" else {"GET", "HEAD", "POST"})
             or len(query) > 8192
             or len(cookies) > 1
             or sum(map(len, cookies)) > 4096
@@ -200,13 +204,14 @@ class OAuthIngress:
                 forwarded = [(b"host", self.public_host.encode())]
                 if cookies:
                     forwarded.append((b"cookie", cookies[0]))
-                reply = await client.get(url, headers=forwarded)
+                reply = await client.request(scope["method"], url, headers=forwarded)
             allowed = {
                 "location",
                 "set-cookie",
                 "cache-control",
                 "referrer-policy",
                 "content-type",
+                "content-security-policy",
             }
             response = Response(
                 reply.content,
@@ -224,12 +229,50 @@ class OAuthIngress:
 
 def create_app(
     tenant: Tenant,
-    graph: Graph,
+    graph: Graph | None,
     history: History | None = None,
     broker_key: str | None = None,
     broker_public_host: str | None = None,
 ):
-    jobs = AuditJobs(graph, tenant.job_retention_seconds)
+    interactive = graph is None
+    if interactive and not broker_key:
+        raise ValueError("Interactive mode requires the broker")
+    legacy_jobs = AuditJobs(graph, tenant.job_retention_seconds) if graph else None
+    session_jobs = {}
+    live_context = ContextVar("live_audit_graph", default=None)
+
+    def leased_jobs(tenant_id, session_id):
+        if session_id is None:
+            raise ValueError("Interactive live collection requires session_id")
+        key = (tenant_id, session_id)
+        if key not in session_jobs:
+            if len(session_jobs) >= 64:
+                session_jobs.pop(next(iter(session_jobs)))
+            lease = AuditLease(tenant_id, session_id, broker_key)
+            session_jobs[key] = AuditJobs(
+                lease,
+                tenant.job_retention_seconds,
+                on_finish=lambda: lease.request("DELETE"),
+            )
+        return session_jobs[key]
+
+    async def authorize_live(tenant_id, session_id):
+        authorize(tenant_id)
+        if interactive:
+            lease = leased_jobs(tenant_id, session_id).graph
+            await lease.check(tenant_id)
+            live_context.set(lease)
+        else:
+            if session_id is not None:
+                raise ValueError("This deployment uses legacy access mode")
+            live_context.set(graph)
+
+    def active_graph():
+        selected = live_context.get()
+        if selected is None:
+            raise ValueError("No authorized audit graph")
+        return selected
+
     host = f"{tenant.host}:{tenant.port}"
     mcp = FastMCP(
         "365MCP",
@@ -262,7 +305,7 @@ def create_app(
             "evidence_mode": "live",
             "schema_version": "2.0",
             "permission_status": "verified_by_collection",
-            "access_mode": "legacy_tenant",
+            "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "history_enabled": history is not None,
             "audit_lifecycle": {
                 "tool": "manage_audit_session" if broker_key is not None else None,
@@ -272,9 +315,15 @@ def create_app(
                 "sign_in_scope": "microsoft_identity_only"
                 if broker_key is not None
                 else None,
-                "provisioning": "unimplemented",
-                "temporary_audit_access": "unimplemented",
-                "application_cleanup": "unimplemented",
+                "provisioning": "browser_approval_required"
+                if interactive
+                else "disabled",
+                "temporary_audit_access": "session_bound"
+                if interactive
+                else "disabled",
+                "application_cleanup": "session_cleanup_with_reconciliation"
+                if interactive
+                else "disabled",
             },
             "collection_limits": {
                 "objects_per_response": 50,
@@ -322,7 +371,7 @@ def create_app(
             "implemented_workloads": sorted(
                 {entry.workload for entry in REGISTRY.values()}
             ),
-            "access_mode": "legacy_tenant",
+            "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "unimplemented_workloads": [
                 "Exchange Online",
                 "Purview",
@@ -356,7 +405,7 @@ def create_app(
         summary=False,
         fields=(),
     ):
-        result = await graph.collect(
+        result = await active_graph().collect(
             tenant_id,
             domain,
             limit,
@@ -390,9 +439,10 @@ def create_app(
         continuation: Continuation | None = None,
         projection: Literal["default", "summary"] = "default",
         fields: Annotated[list[str], Field(min_length=1, max_length=12)] | None = None,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Collect an allowlisted projection. Pass the same scope with an opaque continuation."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         result = await collect(
             tenant_id,
             domain,
@@ -419,11 +469,12 @@ def create_app(
     async def resolve_references(
         tenant_id: UUID,
         references: Annotated[list[Reference], Field(min_length=1, max_length=4)],
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Resolve directory or policy references. Supply app role IDs with the resource principal."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         matches = await asyncio.gather(
-            *(resolve(graph, tenant_id, reference) for reference in references)
+            *(resolve(active_graph(), tenant_id, reference) for reference in references)
         )
         return {
             "tenant_id": str(tenant_id),
@@ -436,9 +487,10 @@ def create_app(
         tenant_id: UUID,
         first_policy_id: UUID,
         second_policy_id: UUID,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Compare two Conditional Access policy projections for potential target overlap."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         results = await asyncio.gather(
             *(
                 collect(tenant_id, Domain.CONDITIONAL_ACCESS, 1, policy_id)
@@ -467,19 +519,22 @@ def create_app(
         tenant_id: UUID,
         policy_id: UUID,
         user_id: UUID,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Inspect configured user and group targeting for one Conditional Access policy."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         policy = await collect(tenant_id, Domain.CONDITIONAL_ACCESS, 1, policy_id)
-        return await inspect_user_targets(graph, tenant_id, policy, user_id)
+        return await inspect_user_targets(active_graph(), tenant_id, policy, user_id)
 
     @mcp.tool()
     async def correlate_device(
-        tenant_id: UUID, device_id: UUID
+        tenant_id: UUID,
+        device_id: UUID,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Compare bounded Entra, Intune and Defender inventories by Entra device ID."""
-        authorize(tenant_id)
-        return await correlate_device_evidence(graph, tenant_id, device_id)
+        await authorize_live(tenant_id, session_id)
+        return await correlate_device_evidence(active_graph(), tenant_id, device_id)
 
     @mcp.tool()
     async def probe_permissions(
@@ -488,9 +543,10 @@ def create_app(
         | None = None,
         targets: Annotated[list[JobTarget], Field(min_length=1, max_length=4)]
         | None = None,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Verify provider access with bounded list calls and return only access metadata."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         if (domains is None) == (targets is None):
             raise ValueError("Provide domains or targeted probes")
         probes = targets or [
@@ -541,9 +597,15 @@ def create_app(
         page_budget: Annotated[int, Field(ge=1, le=MAX_SLICE_PAGES)] = 12,
         active_seconds: Annotated[int, Field(ge=1, le=90)] = 60,
         page_index: Annotated[int, Field(ge=0, lt=MAX_JOB_PAGES)] | None = None,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Start or manage a bounded in-memory collection job for explicit targets."""
         authorize(tenant_id)
+        jobs = leased_jobs(tenant_id, session_id) if interactive else legacy_jobs
+        if action in {"start", "resume"}:
+            await authorize_live(tenant_id, session_id)
+        if interactive and targets:
+            await jobs.graph.check(tenant_id, [target.domain for target in targets])
         if action == "start":
             if targets is None or job_id is not None:
                 raise ValueError("Starting a job requires targets and no job ID")
@@ -563,6 +625,8 @@ def create_app(
             }
         if action == "cancel":
             jobs.cancel(job)
+            if interactive:
+                await jobs.graph.request("DELETE")
         if action == "resume":
             jobs.resume(job)
         return {
@@ -600,7 +664,11 @@ def create_app(
         @mcp.tool()
         async def manage_audit_session(
             tenant_id: UUID,
-            action: Literal["start", "status", "cancel"],
+            action: Literal[
+                "start", "status", "cancel", "approve", "finish", "reconcile"
+            ],
+            domains: Annotated[list[Domain], Field(min_length=1, max_length=32)]
+            | None = None,
             session_id: UUID | None = None,
         ) -> dict[str, JsonValue]:
             """Start or manage a Microsoft sign-in session. Identity verification alone grants no live audit access."""
@@ -612,13 +680,30 @@ def create_app(
             url = f"http://broker:8080/internal/{tenant_id}/sessions"
             if session_id:
                 url = f"{url}/{session_id}"
-            method = {"start": "POST", "status": "GET", "cancel": "DELETE"}[action]
+            if (action == "approve") != (domains is not None):
+                raise ValueError("Only approve accepts collector domains")
+            if action in {"approve", "reconcile"}:
+                if not interactive:
+                    raise ValueError(
+                        "Provisioning requires interactive deployment mode"
+                    )
+                url = f"{url}/{action}"
+            method = (
+                "GET"
+                if action == "status"
+                else "DELETE"
+                if action in {"cancel", "finish"}
+                else "POST"
+            )
             try:
                 async with httpx.AsyncClient(
                     trust_env=False, follow_redirects=False, timeout=4
                 ) as client:
                     response = await client.request(
-                        method, url, headers={"Authorization": f"Bearer {broker_key}"}
+                        method,
+                        url,
+                        headers={"Authorization": f"Bearer {broker_key}"},
+                        json={"domains": domains} if domains is not None else None,
                     )
                     response.raise_for_status()
                     return response.json()
@@ -632,6 +717,14 @@ def create_app(
     ) -> dict[str, JsonValue]:
         """Resolve the read-only application permission manifest for selected collectors."""
         authorize(tenant_id)
+        if interactive:
+            return {
+                "tenant_id": str(tenant_id),
+                "manifest_version": "2.0",
+                "permissions": catalogue_plan(domains),
+                "approval_state": "planning_only",
+                "application_role_resolution": "performed_by_broker_before_writes",
+            }
         return await permission_manifest(graph, tenant_id, domains)
 
     @mcp.tool()
@@ -642,6 +735,7 @@ def create_app(
         job_id: UUID | None = None,
         other_snapshot_id: UUID | None = None,
         page_index: Annotated[int, Field(ge=0, lt=MAX_JOB_PAGES)] | None = None,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Seal, compare, retrieve or delete tenant-scoped encrypted job snapshots."""
         authorize(tenant_id)
@@ -652,6 +746,7 @@ def create_app(
         if action == "seal":
             if job_id is None:
                 raise ValueError("A completed job ID is required")
+            jobs = leased_jobs(tenant_id, session_id) if interactive else legacy_jobs
             job = jobs.get(tenant_id, job_id)
             await asyncio.to_thread(history.seal, tenant_id, job_id, job)
             return {"snapshot_id": str(job_id), "freshness": "historical"}
@@ -704,9 +799,10 @@ def create_app(
         object_id: ObjectID | None = None,
         parent_id: ObjectID | None = None,
         credential_max_days: Annotated[int, Field(ge=1, le=36500)] | None = None,
+        session_id: UUID | None = None,
     ) -> dict[str, JsonValue]:
         """Evaluate a versioned configuration observation using fresh evidence."""
-        authorize(tenant_id)
+        await authorize_live(tenant_id, session_id)
         if credential_max_days is not None and control not in CREDENTIAL_LIFETIME:
             raise ValueError(
                 "The credential validity threshold requires a credential lifetime control"
@@ -752,7 +848,7 @@ def create_app(
                 else:
                     role = result.evidence[0].configured.get("appRoleId")
                     if isinstance(role, str):
-                        dependency = await graph.collect(
+                        dependency = await active_graph().collect(
                             tenant_id,
                             Domain.RESOURCE_PRINCIPAL,
                             1,
@@ -774,7 +870,7 @@ def create_app(
                 )
             )
             if role_ids:
-                dependency = await graph.collect(
+                dependency = await active_graph().collect(
                     tenant_id,
                     Domain.SERVICE_PRINCIPALS,
                     1,
@@ -800,7 +896,14 @@ def from_files():
     root = Path("/run/auditor")
     try:
         tenant = Tenant.model_validate_json((root / "tenant.json").read_bytes())
-        token = CertificateToken(tenant, root / "entra.key", root / "entra.crt")
+        mode = os.environ.get("AUDIT_ACCESS_MODE", "legacy_tenant")
+        if mode not in {"interactive_session", "legacy_tenant"}:
+            raise ValueError("Unknown access mode")
+        token = (
+            CertificateToken(tenant, root / "entra.key", root / "entra.crt")
+            if mode == "legacy_tenant"
+            else None
+        )
         control_path = Path("/run/auditor-broker/control.key")
         broker_key = (
             control_path.read_text().strip() if control_path.is_file() else None
@@ -828,7 +931,9 @@ def from_files():
         ) from None
     return create_app(
         tenant,
-        Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT)),
+        Graph(token, endpoint_token=lambda: token(Provider.ENDPOINT))
+        if token
+        else None,
         history,
         broker_key,
         broker_public_host,

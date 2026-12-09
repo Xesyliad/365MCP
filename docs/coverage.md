@@ -71,3 +71,5 @@ See the [external Phase 4 acceptance prompt](acceptance-phase4.md).
 - Tenant-agnostic operation, interactive administrator sign-in, the provisioning broker, session enforcement, 24-hour certificate issuance, automated cleanup and temporary-app reporting remain outstanding. Modern Intune per-setting deployment remains an evidence gap.
 
 The optional separate Microsoft sign-in broker now supports interactive Microsoft identity verification through `manage_audit_session`. It does not provision, grant, issue audit credentials, or clean up tenant applications. The current MCP still scopes initiation to its legacy tenant bearer.
+
+Interactive deployments now gate live collection on broker-authorized tenant sessions, provide explicit browser approval for the selected read-only collector permissions, and track temporary application and service principal cleanup in a durable journal. A lost Graph creation response remains an explicit manual reconciliation case. Provisioning and destructive cleanup are exercised with synthetic Microsoft responses until separately authorised for a live tenant. The transport remains scoped to one configured tenant per deployment.

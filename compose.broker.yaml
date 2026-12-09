@@ -1,6 +1,7 @@
 services:
   auditor:
     environment:
+      AUDIT_ACCESS_MODE: ${AUDIT_ACCESS_MODE:-interactive_session}
       BROKER_PUBLIC_HOST: ${BROKER_PUBLIC_HOST:?Set the registered OAuth callback hostname}
     volumes:
       - type: bind
@@ -25,5 +26,10 @@ services:
         source: ${BROKER_RUNTIME_DIR:?Set the private broker runtime directory}
         target: /run/broker
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BROKER_STATE_DIR:?Set the private broker journal directory}
+        target: /run/broker-state
         bind:
           create_host_path: false

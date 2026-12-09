@@ -1,26 +1,38 @@
 """Isolated, tenant-bound Microsoft sign-in broker."""
 
 import asyncio
+import hashlib
 import hmac
+import html
+import json
 import logging
 import re
 import secrets
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
+import httpx
 import msal
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse, RedirectResponse
+from starlette.responses import (
+    HTMLResponse,
+    JSONResponse,
+    PlainTextResponse,
+    RedirectResponse,
+)
 from starlette.routing import Route
 
 from auditor.config import DirectSession
+from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
+from auditor.registry import Provider
 
 TTL = 600
 MAX_SESSIONS = 32
@@ -59,21 +71,81 @@ class Session:
     status: str = "awaiting_browser"
     browser: str | None = None
     flow: dict | None = None
+    purpose: str = "identity"
+    operator: str | None = None
+    permissions: list | None = None
+    admin_token: str | None = None
+    client: object | None = None
+    credential_expires_at: str | None = None
 
 
-def create_broker(registration: Registration, internal_key: str, make_client):
+def create_broker(
+    registration: Registration,
+    internal_key: str,
+    make_client,
+    *,
+    journal=None,
+    make_audit_client=None,
+    microsoft=MicrosoftOperations,
+):
     if not re.fullmatch(r"[a-f0-9]{64}", internal_key):
         raise ValueError("Invalid broker control credential")
     sessions: dict[UUID, Session] = {}
     operations = asyncio.Semaphore(2)
+    background = set()
     origin = registration.redirect_uri.removesuffix("/oauth/callback")
     expected_host = urlsplit(origin).netloc
     authorization = f"Bearer {internal_key}".encode()
 
+    async def terminate(identifier, session):
+        session.client = None
+        token, session.admin_token = session.admin_token, None
+        if not journal or not journal.get(session.tenant, identifier):
+            session.status = "cancelled"
+            return
+        session.status = "cleanup_pending"
+        if token:
+
+            def cleanup():
+                with microsoft(token) as api:
+                    return api.cleanup(session.tenant, identifier, journal)
+
+            try:
+                if await asyncio.to_thread(cleanup):
+                    session.status = "cleaned"
+            except (ValueError, OSError, KeyError, httpx.HTTPError):
+                pass
+
+    async def expiry_worker():
+        while True:
+            await asyncio.sleep(5)
+            for identifier, session in list(sessions.items()):
+                if session.expires <= time.monotonic() and session.status not in {
+                    "provisioning",
+                    "cancellation_requested",
+                }:
+                    if session.client or session.admin_token:
+                        await terminate(identifier, session)
+                    sessions.pop(identifier, None)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        task = asyncio.create_task(expiry_worker())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     def current():
         now = time.monotonic()
         for identifier, session in list(sessions.items()):
-            if session.expires <= now:
+            if (
+                session.expires <= now
+                and not session.client
+                and not session.admin_token
+                and session.status not in {"provisioning", "cancellation_requested"}
+            ):
                 del sessions[identifier]
 
     def authenticated(request):
@@ -88,8 +160,26 @@ def create_broker(registration: Registration, internal_key: str, make_client):
             "tenant_id": str(session.tenant),
             "state": session.status,
             "expires_in_seconds": max(0, int(session.expires - time.monotonic())),
-            "scope": "microsoft_identity_only",
-            "live_audit_authorized": False,
+            "scope": session.purpose,
+            "live_audit_authorized": session.status == "ready"
+            and session.client is not None
+            and session.expires > time.monotonic(),
+            "approved_domains": sorted(
+                {
+                    domain
+                    for permission in (session.permissions or [])
+                    for domain in permission["domains"]
+                }
+            ),
+            "cleanup": cleanup_report(session.tenant, identifier),
+        }
+
+    def cleanup_report(tenant, identifier):
+        record = journal.get(tenant, identifier) if journal else None
+        if not record:
+            return None
+        return {key: value for key, value in record.items() if key != "operator"} | {
+            "engineer_reminder": f"Confirm removal of {record['application_name']} and its enterprise application and grants."
         }
 
     async def manage(request: Request):
@@ -99,7 +189,7 @@ def create_broker(registration: Registration, internal_key: str, make_client):
             )
         current()
         tenant = request.path_params["tenant"]
-        if request.method == "POST":
+        if request.method == "POST" and "session_id" not in request.path_params:
             if len(sessions) >= MAX_SESSIONS:
                 return JSONResponse(
                     {"error": "capacity"}, status_code=429, headers=HEADERS
@@ -116,21 +206,135 @@ def create_broker(registration: Registration, internal_key: str, make_client):
             )
         identifier = request.path_params["session_id"]
         session = sessions.get(identifier)
+        record = journal.get(tenant, identifier) if journal else None
+        if request.method == "POST":
+            action = request.path_params["action"]
+            if not journal:
+                return JSONResponse(
+                    {"error": "provisioning_disabled"}, status_code=409, headers=HEADERS
+                )
+            if action == "approve":
+                if (
+                    not session
+                    or session.tenant != tenant
+                    or session.status != "identity_verified"
+                ):
+                    return JSONResponse(
+                        {"error": "identity_required"}, status_code=409, headers=HEADERS
+                    )
+                body = bytearray()
+                async for chunk in request.stream():
+                    body.extend(chunk)
+                    if len(body) > 4096:
+                        return JSONResponse(
+                            {"error": "plan_too_large"}, status_code=413
+                        )
+                try:
+                    domains = json.loads(body)["domains"]
+                    if not isinstance(domains, list) or not 1 <= len(domains) <= 32:
+                        raise ValueError("Invalid domain list")
+                    session.permissions = plan(domains)
+                except (ValueError, KeyError, TypeError):
+                    return JSONResponse(
+                        {"error": "invalid_audit_plan"}, status_code=400
+                    )
+            elif action == "reconcile":
+                if (
+                    not record
+                    or record["state"] != "cleanup_pending"
+                    or len(sessions) >= MAX_SESSIONS
+                ):
+                    return JSONResponse(
+                        {"error": "cleanup_unavailable"}, status_code=409
+                    )
+                session = sessions[identifier] = Session(
+                    tenant, None, time.monotonic() + TTL
+                )
+                session.operator = record["operator"]
+            else:
+                return JSONResponse({"error": "invalid_action"}, status_code=404)
+            session.purpose = "provision" if action == "approve" else "cleanup"
+            session.status = "awaiting_approval"
+            session.expires = time.monotonic() + TTL
+            session.launch = secrets.token_urlsafe(32)
+            return JSONResponse(
+                result(session, identifier)
+                | {
+                    "permission_plan": session.permissions,
+                    "authorization_url": f"{origin}/oauth/start/{identifier}/{session.launch}",
+                },
+                headers=HEADERS,
+            )
         if session is None or session.tenant != tenant:
+            if record and request.method == "GET":
+                return JSONResponse(
+                    {
+                        "session_id": str(identifier),
+                        "state": record["state"],
+                        "live_audit_authorized": False,
+                        "cleanup": cleanup_report(tenant, identifier),
+                    },
+                    headers=HEADERS,
+                )
             return JSONResponse(
                 {"error": "session_unavailable"}, status_code=404, headers=HEADERS
             )
         if request.method == "DELETE":
-            session.status, session.launch, session.browser, session.flow = (
-                "cancelled",
-                None,
-                None,
-                None,
-            )
+            if session.status in {"provisioning", "cancellation_requested"}:
+                session.status = "cancellation_requested"
+                return JSONResponse(result(session, identifier), headers=HEADERS)
+            session.launch = session.browser = session.flow = None
+            await terminate(identifier, session)
         return JSONResponse(result(session, identifier), headers=HEADERS)
+
+    async def audit_token(request: Request):
+        if not authenticated(request):
+            return JSONResponse(
+                {"error": "unauthorized"}, status_code=401, headers=HEADERS
+            )
+        session = sessions.get(request.path_params["session_id"])
+        try:
+            provider = Provider(request.path_params["provider"])
+        except ValueError:
+            return JSONResponse({"error": "invalid_provider"}, status_code=404)
+        if (
+            not session
+            or session.tenant != request.path_params["tenant"]
+            or session.status != "ready"
+            or not session.client
+            or session.expires <= time.monotonic()
+            or not any(
+                provider == item["provider"] for item in session.permissions or []
+            )
+        ):
+            return JSONResponse(
+                {"error": "audit_access_denied"}, status_code=403, headers=HEADERS
+            )
+        try:
+            async with operations:
+                token = await asyncio.to_thread(
+                    session.client.acquire_token_for_client,
+                    scopes=[f"{provider.audience}/.default"],
+                )
+            if (
+                session.status != "ready"
+                or not session.client
+                or session.expires <= time.monotonic()
+            ):
+                raise ValueError("Audit lease ended")
+            return JSONResponse(
+                {"access_token": token["access_token"]}, headers=HEADERS
+            )
+        except (ValueError, KeyError, OSError):
+            return JSONResponse(
+                {"error": "audit_token_unavailable"}, status_code=503, headers=HEADERS
+            )
 
     def browser_host(request):
         return request.headers.getlist("host") == [expected_host]
+
+    def cookie_name(state):
+        return f"{COOKIE}-{hashlib.sha256(state.encode()).hexdigest()[:16]}"
 
     async def start(request: Request):
         if not browser_host(request):
@@ -150,11 +354,31 @@ def create_broker(registration: Registration, internal_key: str, make_client):
                 status_code=404,
                 headers=HEADERS,
             )
+        if request.method == "HEAD":
+            return PlainTextResponse("", headers=HEADERS)
+        if request.method == "GET":
+            entries = "".join(
+                f"<li>{html.escape(str(item['provider']))}: {html.escape(item['permission'])}</li>"
+                for item in session.permissions or []
+            )
+            purpose = {
+                "identity": "Verify your Microsoft identity.",
+                "provision": "Approve creation and eventual deletion of one temporary audit application with the listed permissions.",
+                "cleanup": "Approve cleanup of the temporary application recorded for this session.",
+            }[session.purpose]
+            return HTMLResponse(
+                f"<h1>365MCP Microsoft sign-in</h1><p>{purpose}</p><ul>{entries}</ul>"
+                '<form method="post"><button type="submit">Continue to Microsoft</button></form>',
+                headers=HEADERS
+                | {
+                    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
+                },
+            )
         session.status, session.launch = "starting", None
 
         def initiate():
             return make_client(session.tenant).initiate_auth_code_flow(
-                [],
+                ELEVATED_SCOPES if session.purpose != "identity" else [],
                 redirect_uri=registration.redirect_uri,
                 prompt="login",
                 response_mode="query",
@@ -177,7 +401,7 @@ def create_broker(registration: Registration, internal_key: str, make_client):
                 flow["auth_uri"], status_code=303, headers=HEADERS
             )
             response.set_cookie(
-                COOKIE,
+                cookie_name(flow["state"]),
                 session.browser,
                 max_age=TTL,
                 secure=True,
@@ -209,7 +433,7 @@ def create_broker(registration: Registration, internal_key: str, make_client):
                 "Invalid OAuth response.", status_code=400, headers=HEADERS
             )
         state = params["state"]
-        cookie = request.cookies.get(COOKIE, "")
+        cookie = request.cookies.get(cookie_name(state), "")
         for session in sessions.values():
             if (
                 session.flow
@@ -233,13 +457,15 @@ def create_broker(registration: Registration, internal_key: str, make_client):
                 {"state": state, "code": params["code"]},
             )
             claims = response.get("id_token_claims", {})
-            return (
+            valid = (
                 claims.get("tid") == str(session.tenant)
                 and claims.get("aud") == str(registration.client_id)
                 and claims.get("iss")
                 == f"https://login.microsoftonline.com/{session.tenant}/v2.0"
                 and bool(claims.get("oid"))
+                and (session.operator is None or claims.get("oid") == session.operator)
             )
+            return (claims, response) if valid else None
 
         try:
             async with operations:
@@ -248,17 +474,107 @@ def create_broker(registration: Registration, internal_key: str, make_client):
             verified = False
         if session.status != "verifying" or session.expires <= time.monotonic():
             verified = False
+        elif verified:
+            claims, token_result = verified
+            session.operator = claims["oid"]
+            if session.purpose == "identity":
+                session.status = "identity_verified"
+            else:
+                token = token_result.get("access_token")
+                granted = {
+                    scope.rsplit("/", 1)[-1]
+                    for scope in token_result.get("scope", "").split()
+                }
+                if not token or not set(ELEVATED_SCOPES).issubset(granted):
+                    session.status, verified = "failed", False
+                else:
+                    identifier = next(
+                        key
+                        for key, candidate in sessions.items()
+                        if candidate is session
+                    )
+                    session.admin_token = token
+                    session.expires = time.monotonic() + max(
+                        0, min(int(token_result.get("expires_in", 0)) - 120, 23 * 3600)
+                    )
+                    if (
+                        session.purpose == "cleanup"
+                        or session.expires <= time.monotonic()
+                    ):
+                        await terminate(identifier, session)
+                    else:
+                        session.status = "provisioning"
+
+                        def provision():
+                            with microsoft(token) as api:
+                                return api.provision(
+                                    session.tenant,
+                                    identifier,
+                                    session.permissions,
+                                    journal,
+                                    session.operator,
+                                )
+
+                        async def provision_and_verify():
+                            try:
+                                async with operations:
+                                    record, key = await asyncio.to_thread(provision)
+                                if (
+                                    session.status != "provisioning"
+                                    or session.expires <= time.monotonic()
+                                ):
+                                    raise ValueError(
+                                        "Session ended during provisioning"
+                                    )
+                                audit = make_audit_client(
+                                    session.tenant, record["app_client_id"], key
+                                )
+                                for provider in {
+                                    item["provider"] for item in session.permissions
+                                }:
+                                    async with operations:
+                                        result = await asyncio.to_thread(
+                                            audit.acquire_token_for_client,
+                                            scopes=[f"{provider.audience}/.default"],
+                                        )
+                                    if not result.get("access_token"):
+                                        raise ValueError(
+                                            "Temporary identity token unavailable"
+                                        )
+                                if (
+                                    session.status != "provisioning"
+                                    or session.expires <= time.monotonic()
+                                ):
+                                    raise ValueError(
+                                        "Session ended during verification"
+                                    )
+                                session.client = audit
+                                session.credential_expires_at = record[
+                                    "credential_expires_at"
+                                ]
+                                session.status = "ready"
+                            except Exception:  # noqa: BLE001 - partial writes require safe cleanup
+                                await terminate(identifier, session)
+
+                        task = asyncio.create_task(provision_and_verify())
+                        background.add(task)
+                        task.add_done_callback(background.discard)
+
         else:
-            session.status = "identity_verified" if verified else "failed"
+            session.status = "failed"
         response = PlainTextResponse(
-            "Microsoft identity verified. Return to the audit client."
+            "Microsoft sign-in verified. Return to the audit client for session status."
             if verified
             else "Microsoft sign-in could not be verified.",
             status_code=200 if verified else 400,
             headers=HEADERS,
         )
         response.delete_cookie(
-            COOKIE, path="/oauth/callback", secure=True, httponly=True, samesite="lax"
+            cookie_name(state),
+            path="/oauth/callback",
+            secure=True,
+            httponly=True,
+            samesite="lax",
         )
         return response
 
@@ -270,9 +586,24 @@ def create_broker(registration: Registration, internal_key: str, make_client):
                 manage,
                 methods=["GET", "DELETE"],
             ),
-            Route("/oauth/start/{session_id:uuid}/{launch}", start, methods=["GET"]),
+            Route(
+                "/internal/{tenant:uuid}/sessions/{session_id:uuid}/{action}",
+                manage,
+                methods=["POST"],
+            ),
+            Route(
+                "/internal/{tenant:uuid}/sessions/{session_id:uuid}/tokens/{provider}",
+                audit_token,
+                methods=["POST"],
+            ),
+            Route(
+                "/oauth/start/{session_id:uuid}/{launch}",
+                start,
+                methods=["GET", "POST"],
+            ),
             Route("/oauth/callback", callback, methods=["GET"]),
-        ]
+        ],
+        lifespan=lifespan,
     )
 
 
@@ -304,4 +635,25 @@ def from_files():
             token_cache=msal.TokenCache(),
         )
 
-    return create_broker(registration, internal_key, client)
+    directory = Path("/run/broker-state")
+    journal = Journal(directory / "cleanup.sqlite3") if directory.is_dir() else None
+    if journal:
+        journal.recover()
+
+    def audit_client(tenant, client_id, key):
+        return msal.ConfidentialClientApplication(
+            client_id,
+            client_credential=key,
+            authority=f"https://login.microsoftonline.com/{tenant}",
+            instance_discovery=False,
+            http_client=DirectSession(),
+            token_cache=msal.TokenCache(),
+        )
+
+    return create_broker(
+        registration,
+        internal_key,
+        client,
+        journal=journal,
+        make_audit_client=audit_client,
+    )
