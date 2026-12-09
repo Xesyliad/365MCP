@@ -26,7 +26,7 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
             assert kwargs["redirect_uri"] == REGISTRATION.redirect_uri
             return {
                 "state": "synthetic-state",
-                "auth_uri": "https://login.microsoftonline.com/example",
+                "auth_uri": f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize",
             }
 
         def acquire_token_by_auth_code_flow(self, flow, response):
@@ -63,8 +63,20 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
             ).status_code == 404
             launch = urlsplit(started["authorization_url"]).path
             assert (await client.head(launch)).status_code == 200
+            page = await client.get(launch)
+            assert page.status_code == 200
+            assert '<form method="post">' in page.text and "<script" not in page.text
+            form_action = next(
+                directive.strip().split()[1:]
+                for directive in page.headers["content-security-policy"].split(";")
+                if directive.strip().startswith("form-action ")
+            )
+            assert form_action == ["'self'", "https://login.microsoftonline.com"]
             assert (await client.get(launch)).status_code == 200
-            response = await client.post(launch)
+            response = await client.post(launch, follow_redirects=False)
+            assert response.headers["location"] == (
+                f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
+            )
             assert response.status_code == 303 and any(
                 name.startswith(COOKIE) for name in response.cookies
             )
@@ -109,7 +121,7 @@ def test_concurrent_sessions_have_independent_launches_and_expire(monkeypatch):
         def initiate_auth_code_flow(self, *_args, **_kwargs):
             return {
                 "state": "synthetic",
-                "auth_uri": "https://login.microsoftonline.com/example",
+                "auth_uri": f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize",
             }
 
     async def run():

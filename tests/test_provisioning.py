@@ -138,7 +138,7 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
         def initiate_auth_code_flow(self, scopes, **_):
             return {
                 "state": "approved" if scopes else "identity",
-                "auth_uri": "https://login.microsoftonline.com/example",
+                "auth_uri": f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize",
             }
 
         def acquire_token_by_auth_code_flow(self, flow, response):

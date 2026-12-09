@@ -38,6 +38,7 @@ TTL = 600
 MAX_SESSIONS = 32
 COOKIE = "__Secure-365mcp-oauth"
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+MICROSOFT_LOGIN = "login.microsoftonline.com"
 
 
 class Registration(BaseModel):
@@ -371,7 +372,10 @@ def create_broker(
                 '<form method="post"><button type="submit">Continue to Microsoft</button></form>',
                 headers=HEADERS
                 | {
-                    "Content-Security-Policy": "default-src 'none'; form-action 'self'; frame-ancestors 'none'"
+                    "Content-Security-Policy": (
+                        f"default-src 'none'; form-action 'self' https://{MICROSOFT_LOGIN}; "
+                        "frame-ancestors 'none'; base-uri 'none'"
+                    )
                 },
             )
         session.status, session.launch = "starting", None
@@ -388,7 +392,11 @@ def create_broker(
             async with operations:
                 flow = await asyncio.to_thread(initiate)
             target = urlsplit(flow["auth_uri"])
-            if target.scheme != "https" or target.netloc != "login.microsoftonline.com":
+            if (
+                target.scheme != "https"
+                or target.netloc != MICROSOFT_LOGIN
+                or target.path != f"/{session.tenant}/oauth2/v2.0/authorize"
+            ):
                 raise ValueError("Unexpected Microsoft authorization host")
             if session.status != "starting" or session.expires <= time.monotonic():
                 return PlainTextResponse(
