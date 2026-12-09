@@ -264,6 +264,18 @@ def create_app(
             "permission_status": "verified_by_collection",
             "access_mode": "legacy_tenant",
             "history_enabled": history is not None,
+            "audit_lifecycle": {
+                "tool": "manage_audit_session" if broker_key is not None else None,
+                "interactive_sign_in": "configured"
+                if broker_key is not None
+                else "disabled",
+                "sign_in_scope": "microsoft_identity_only"
+                if broker_key is not None
+                else None,
+                "provisioning": "unimplemented",
+                "temporary_audit_access": "unimplemented",
+                "application_cleanup": "unimplemented",
+            },
             "collection_limits": {
                 "objects_per_response": 50,
                 "upstream_pages_per_response": 6,
@@ -279,6 +291,7 @@ def create_app(
                 "static_policy_comparison",
                 "versioned_controls",
                 "bounded_audit_jobs",
+                *(["interactive_microsoft_sign_in"] if broker_key is not None else []),
             ],
         }
 
