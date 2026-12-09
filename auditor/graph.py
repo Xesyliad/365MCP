@@ -1,5 +1,6 @@
 import asyncio
 import json
+import random
 import re
 import secrets
 import time
@@ -52,6 +53,12 @@ class Collection(BaseModel):
     continuation: str | None = None
     truncated: bool = False
     error: str | None = None
+    evidence_category: str = "configured"
+    inventory_complete: bool = False
+    projected_properties_complete: bool = False
+    duplicates_skipped: int = 0
+    retryable: bool = False
+    retry_after_seconds: float | None = None
     evidence_state: str = "unknown"
     licensing_and_access_notes: list[str] = Field(default_factory=list)
     unresolved_references: list[dict[str, JsonValue]] = Field(default_factory=list)
@@ -64,12 +71,24 @@ class Cursor:
     url: httpx.URL
     offset: int
     expires: float
+    ids: frozenset[str]
+    visited: frozenset[httpx.URL]
+    properties_incomplete: bool
 
 
 class GraphFailure(Exception):
-    def __init__(self, reason: str, request_id: UUID | None = None):
+    def __init__(
+        self,
+        reason: str,
+        request_id: UUID | None = None,
+        *,
+        retryable=False,
+        retry_after=None,
+    ):
         super().__init__(reason)
         self.request_id = request_id
+        self.retryable = retryable
+        self.retry_after = retry_after
 
 
 def correlation(value: str | None) -> UUID | None:
@@ -124,6 +143,9 @@ class Graph:
         self.token = token
         self.transport = transport
         self.cursors: dict[str, Cursor] = {}
+        self.catalogues = {}
+        self.requests = asyncio.Semaphore(8)
+        self.intune_requests = asyncio.Semaphore(4)
         self.token_task: asyncio.Task[str] | None = None
 
     async def token_for_collection(self) -> str:
@@ -131,45 +153,123 @@ class Graph:
             self.token_task = asyncio.create_task(asyncio.to_thread(self.token))
         return await asyncio.shield(self.token_task)
 
-    async def page(self, client, url):
-        for attempt in range(3):
-            async with client.stream("GET", url) as response:
-                request_id = correlation(response.headers.get("request-id"))
-                if response.status_code == 200:
-                    if (
-                        response.headers.get("content-encoding", "identity")
-                        != "identity"
-                    ):
-                        raise GraphFailure("unsupported_response_encoding")
-                    body = bytearray()
-                    async for chunk in response.aiter_raw(chunk_size=16384):
-                        body.extend(chunk)
-                        if len(body) > MAX_PAGE_BYTES:
-                            raise GraphFailure("page_size_limit")
-                    try:
-                        return json.loads(body), request_id
-                    except (ValueError, RecursionError):
-                        raise GraphFailure("invalid_response") from None
-                if response.status_code in (401, 403):
-                    raise GraphFailure(
-                        "permission_or_service_access_denied", request_id
-                    )
-                if response.status_code not in (429, 502, 503, 504) or attempt == 2:
-                    raise GraphFailure(
-                        f"upstream_http_{response.status_code}", request_id
-                    )
-                retry = retry_delay(
-                    response.headers.get("retry-after", str(2**attempt))
-                )
-                if retry is None or retry > 5:
-                    raise GraphFailure("upstream_retry_deferred", request_id)
-            await asyncio.sleep(retry)
+    async def read_page(self, client, url, max_bytes):
+        async with client.stream("GET", url) as response:
+            request_id = correlation(response.headers.get("request-id"))
+            status = response.status_code
+            if status == 200:
+                if response.headers.get("content-encoding", "identity") != "identity":
+                    raise GraphFailure("unsupported_response_encoding", request_id)
+                body = bytearray()
+                async for chunk in response.aiter_raw(chunk_size=16384):
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        raise GraphFailure("page_size_limit", request_id)
+                try:
+                    return json.loads(body), request_id
+                except (ValueError, RecursionError):
+                    raise GraphFailure("invalid_response", request_id) from None
+            if status in (401, 403):
+                raise GraphFailure("permission_or_service_access_denied", request_id)
+            header = response.headers.get("retry-after")
+            raise GraphFailure(
+                f"upstream_http_{status}",
+                request_id,
+                retryable=status in (429, 500, 502, 503, 504),
+                retry_after=retry_delay(header) if header else None,
+            )
 
-    def save_cursor(self, scope, url, offset):
-        if len(self.cursors) >= 128:
+    async def page(self, client, url, max_bytes=MAX_PAGE_BYTES):
+        for attempt in range(3):
+            try:
+                async with self.requests:
+                    if "/deviceManagement/" in url.path:
+                        async with self.intune_requests:
+                            return await self.read_page(client, url, max_bytes)
+                    return await self.read_page(client, url, max_bytes)
+            except httpx.TransportError:
+                failure = GraphFailure("upstream_transport_failure", retryable=True)
+            except GraphFailure as error:
+                failure = error
+            if not failure.retryable or attempt == 2:
+                raise failure
+            delay = failure.retry_after
+            if delay is None:
+                delay = random.uniform(0.1, 0.25 * 2**attempt)
+            if delay > 5:
+                raise GraphFailure(
+                    "upstream_retry_deferred",
+                    failure.request_id,
+                    retryable=True,
+                    retry_after=delay,
+                )
+            await asyncio.sleep(delay)
+
+    async def permission_catalogue(self, client, tenant, url):
+        key = (tenant, url)
+        cached = self.catalogues.get(key)
+        if cached and cached[0] > time.monotonic():
+            return cached[1:]
+        self.catalogues.pop(key, None)
+        row, request_id = await self.page(client, url, 4 * 1024 * 1024)
+        if not isinstance(row, dict):
+            raise GraphFailure("invalid_response", request_id)
+        collected_at = datetime.now(UTC)
+        catalogue = {
+            field: row[field]
+            for field in ("id", "displayName", "appId", "accountEnabled")
+            if field in row
+        }
+        for field in ("appRoles", "oauth2PermissionScopes"):
+            if isinstance(row.get(field), list):
+                catalogue[field] = [
+                    {
+                        name: entry[name]
+                        for name in (
+                            "id",
+                            "value",
+                            "isEnabled",
+                            "type",
+                            "displayName",
+                            "allowedMemberTypes",
+                        )
+                        if name in entry
+                    }
+                    for entry in row[field]
+                    if isinstance(entry, dict)
+                ]
+        if len(self.catalogues) >= 8:
+            self.catalogues.pop(next(iter(self.catalogues)))
+        self.catalogues[key] = (
+            time.monotonic() + 300,
+            catalogue,
+            request_id,
+            collected_at,
+        )
+        return catalogue, request_id, collected_at
+
+    def save_cursor(self, scope, url, offset, ids, visited, properties_incomplete):
+        while self.cursors and (
+            len(self.cursors) >= 128
+            or sum(
+                len(cursor.ids) + len(cursor.visited)
+                for cursor in self.cursors.values()
+            )
+            + len(ids)
+            + len(visited)
+            > 40_000
+        ):
             del self.cursors[next(iter(self.cursors))]
         value = secrets.token_urlsafe(24)
-        self.cursors[value] = Cursor(scope, url, offset, time.monotonic() + 300)
+        self.cursors[value] = Cursor(
+            scope,
+            url,
+            offset,
+            time.monotonic() + 300,
+            frozenset(ids),
+            frozenset(visited),
+            properties_incomplete,
+        )
         return value
 
     async def collect(
@@ -183,6 +283,8 @@ class Graph:
         continuation: str | None = None,
         match_field: Literal["appId", "templateId"] | None = None,
         app_role_ids: tuple[str, ...] = (),
+        delegated_scope_ids: tuple[str, ...] = (),
+        delegated_scope_names: tuple[str, ...] = (),
         summary: bool = False,
         selected_fields: tuple[str, ...] = (),
     ) -> Collection:
@@ -227,10 +329,17 @@ class Graph:
             raise ValueError(
                 "Selected fields must belong to the collector and use the default projection"
             )
+        targeted_permissions = domain in (
+            Domain.RESOURCE_PRINCIPAL,
+            Domain.RESOURCE_BY_APP,
+        ) and bool(app_role_ids or delegated_scope_ids or delegated_scope_names)
+        if domain in (Domain.SERVICE_PRINCIPALS, Domain.APPLICATIONS):
+            query["$top"] = "100" if summary else "10"
         result = Collection(
             tenant_id=tenant,
             domain=domain,
             workload=collector.workload,
+            evidence_category=collector.evidence_category,
             source=f"{GRAPH}{path}",
             api_version=collector.version,
             required_permission=collector.permission,
@@ -253,6 +362,8 @@ class Graph:
             parent_id,
             match_field,
             app_role_ids,
+            delegated_scope_ids,
+            delegated_scope_names,
             summary,
             selected_fields,
         )
@@ -288,13 +399,25 @@ class Graph:
             query["$select"] = ",".join(["id", *allowed])
         url = httpx.URL(result.source, params=query)
         offset = 0
+        ids = set()
+        seen = set()
+        properties_incomplete = False
         if continuation:
             cursor = self.cursors.get(continuation)
             if not cursor or cursor.scope != scope or cursor.expires < time.monotonic():
                 raise ValueError("Invalid or expired continuation")
             url, offset = cursor.url, cursor.offset
+            ids.update(cursor.ids)
+            seen.update(cursor.visited)
+            properties_incomplete = cursor.properties_incomplete
         byte_budget = 100_000
-        seen = set()
+        visited_before_page = seen.copy()
+
+        def checkpoint(index):
+            return self.save_cursor(
+                scope, url, index, ids, visited_before_page, properties_incomplete
+            )
+
         try:
             async with asyncio.timeout(30):
                 try:
@@ -314,8 +437,23 @@ class Graph:
                     for page_number in range(MAX_PAGES):
                         if url in seen:
                             raise GraphFailure("continuation_cycle")
+                        visited_before_page = seen.copy()
                         seen.add(url)
-                        page, request_id = await self.page(client, url)
+                        collected_at = None
+                        if targeted_permissions:
+                            (
+                                page,
+                                request_id,
+                                collected_at,
+                            ) = await self.permission_catalogue(client, tenant, url)
+                        else:
+                            max_bytes = (
+                                4 * 1024 * 1024
+                                if domain
+                                in (Domain.SERVICE_PRINCIPALS, Domain.APPLICATIONS)
+                                else MAX_PAGE_BYTES
+                            )
+                            page, request_id = await self.page(client, url, max_bytes)
                         if request_id:
                             result.request_ids.append(request_id)
                         if not isinstance(page, dict):
@@ -342,28 +480,63 @@ class Graph:
                             ):
                                 raise GraphFailure("invalid_object_id")
                             key = item.get(match_field) if match_field else identifier
+                            if domain is Domain.RESOURCE_BY_APP:
+                                key = item.get("appId")
                             if lookup is not None and not identifiers_match(
                                 key, lookup
                             ):
                                 continue
-                            if app_role_ids and isinstance(item.get("appRoles"), list):
-                                item = item | {
-                                    "appRoles": [
-                                        role
-                                        for role in item["appRoles"]
-                                        if isinstance(role, dict)
-                                        and role.get("id") in app_role_ids
-                                    ]
-                                }
-                                item.pop("oauth2PermissionScopes", None)
+                            record_key = (
+                                identifier.lower()
+                                if correlation(identifier)
+                                else identifier
+                            )
+                            if record_key in ids:
+                                result.duplicates_skipped += 1
+                                continue
+                            if len(ids) >= 10_000:
+                                raise GraphFailure("inventory_tracking_limit")
+                            if targeted_permissions:
+                                item = item.copy()
+                                for field, definition_ids, names in (
+                                    ("appRoles", app_role_ids, ()),
+                                    (
+                                        "oauth2PermissionScopes",
+                                        delegated_scope_ids,
+                                        delegated_scope_names,
+                                    ),
+                                ):
+                                    entries = item.get(field)
+                                    if isinstance(entries, list):
+                                        item[field] = [
+                                            entry
+                                            for entry in entries
+                                            if isinstance(entry, dict)
+                                            and (
+                                                any(
+                                                    identifiers_match(
+                                                        entry.get("id"), target
+                                                    )
+                                                    for target in definition_ids
+                                                )
+                                                or entry.get("value") in names
+                                            )
+                                        ]
                             settings, truncated = configured(domain, item, fields)
-                            if len(json.dumps(settings)) > MAX_FIELDS_BYTES:
-                                truncated.update(settings)
-                                settings = {}
+                            remaining = MAX_FIELDS_BYTES
+                            for field in sorted(
+                                settings, key=lambda key: len(json.dumps(settings[key]))
+                            ):
+                                size = len(json.dumps({field: settings[field]})) + 2
+                                if size > remaining:
+                                    truncated.add(field)
+                                    del settings[field]
+                                else:
+                                    remaining -= size
                             evidence = Evidence(
                                 object_id=identifier,
                                 request_id=request_id,
-                                collected_at=datetime.now(UTC),
+                                collected_at=collected_at or datetime.now(UTC),
                                 configured=settings,
                                 truncated_fields=sorted(truncated),
                                 property_states={
@@ -379,17 +552,19 @@ class Graph:
                             )
                             size = len(evidence.model_dump_json().encode())
                             if len(result.evidence) == limit or size > byte_budget:
-                                result.continuation = self.save_cursor(
-                                    scope, url, index
-                                )
+                                if not result.evidence:
+                                    raise GraphFailure("object_output_size_limit")
+                                result.continuation = checkpoint(index)
                                 raise GraphFailure(
                                     "result_limit"
                                     if len(result.evidence) == limit
                                     else "output_size_limit"
                                 )
+                            ids.add(record_key)
                             result.evidence.append(evidence)
                             byte_budget -= size
                             if truncated:
+                                properties_incomplete = True
                                 result.truncated = True
                             if lookup is not None:
                                 break
@@ -404,8 +579,13 @@ class Graph:
                         if following is None or (
                             lookup is not None and result.evidence
                         ):
+                            result.inventory_complete = True
+                            result.projected_properties_complete = (
+                                not properties_incomplete
+                            )
+                            result.truncated = properties_incomplete
                             result.status = (
-                                "partial" if result.truncated else "complete"
+                                "partial" if properties_incomplete else "complete"
                             )
                             result.limitation = (
                                 "projection_truncated" if result.truncated else None
@@ -421,16 +601,28 @@ class Graph:
                         offset = 0
                         if collector.collection_property != "value":
                             raise GraphFailure("expanded_collection_incomplete")
-                        url = next_url(following, path, query)
+                        static_query = {
+                            key: value for key, value in query.items() if key != "$top"
+                        }
+                        url = next_url(following, path, static_query)
+                        visited_before_page = seen.copy()
+                        if len(seen) >= 1024:
+                            raise GraphFailure("inventory_page_tracking_limit")
                         if page_number == MAX_PAGES - 1:
                             if url in seen:
                                 raise GraphFailure("continuation_cycle")
-                            result.continuation = self.save_cursor(scope, url, 0)
+                            result.continuation = checkpoint(0)
                             raise GraphFailure("page_limit")
-        except (TimeoutError, httpx.HTTPError):
-            result.limitation = "upstream_transport_failure"
+        except TimeoutError:
+            result.limitation = "request_deadline"
+            result.retryable = True
+            result.continuation = checkpoint(offset)
         except GraphFailure as failure:
             result.limitation = str(failure)
+            result.retryable = failure.retryable
+            result.retry_after_seconds = failure.retry_after
+            if failure.retryable:
+                result.continuation = checkpoint(offset)
             if failure.request_id:
                 result.request_ids.append(failure.request_id)
         if result.limitation and result.status != "partial":

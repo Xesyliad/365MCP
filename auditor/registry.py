@@ -17,6 +17,8 @@ class Domain(StrEnum):
     GROUP_MEMBERS = "entra.group_members"
     APPLICATIONS = "entra.applications"
     SERVICE_PRINCIPALS = "entra.service_principals"
+    RESOURCE_BY_APP = "entra.resource_service_principal_by_app_id"
+    ROLE_DEFINITION = "entra.role_definition"
     RESOURCE_PRINCIPAL = "entra.resource_service_principal"
     APPLICATION_OWNERS = "entra.application_owners"
     PRINCIPAL_OWNERS = "entra.service_principal_owners"
@@ -41,6 +43,16 @@ class Domain(StrEnum):
     CROSS_TENANT = "entra.cross_tenant_default"
     CROSS_TENANT_PARTNERS = "entra.cross_tenant_partners"
     DEVICE_CONFIGURATION = "intune.device_configuration"
+    CATALOG_POLICIES = "intune.configuration_policies"
+    CATALOG_SETTINGS = "intune.configuration_policy_settings"
+    CATALOG_ASSIGNMENTS = "intune.configuration_policy_assignments"
+    CONFIG_ASSIGNMENTS = "intune.legacy_configuration_assignments"
+    COMPLIANCE_ASSIGNMENTS = "intune.compliance_assignments"
+    CONFIG_STATUS = "intune.configuration_device_status"
+    COMPLIANCE_STATUS = "intune.compliance_device_status"
+    ASSIGNMENT_FILTERS = "intune.assignment_filters"
+    ENTRA_DEVICES = "entra.devices"
+    MANAGED_DEVICES = "intune.managed_devices"
     DEVICE_COMPLIANCE = "intune.device_compliance"
 
 
@@ -55,6 +67,7 @@ class Collector:
     limitation: str | None = None
     collection_property: str = "value"
     parent_filter: str = ""
+    evidence_category: str = "configured"
 
     @property
     def version(self) -> str:
@@ -62,9 +75,7 @@ class Collector:
 
     @property
     def workload(self) -> str:
-        return (
-            "Intune" if self.path.startswith("/v1.0/deviceManagement/") else "Entra ID"
-        )
+        return "Intune" if "/deviceManagement/" in self.path else "Entra ID"
 
 
 def entra(path, permission, fields, **options):
@@ -97,6 +108,28 @@ GROUP_SCHEDULE_FIELDS = (
     "principalId groupId accessId memberType startDateTime endDateTime"
 )
 DIRECTORY_SCOPE = "scopeId eq '/' and scopeType eq 'DirectoryRole'"
+ROLE_DEFINITION_FIELDS = "displayName templateId isBuiltIn isEnabled"
+RESOURCE_FIELDS = "displayName appId accountEnabled appRoles oauth2PermissionScopes"
+INTUNE_METADATA = "displayName @odata.type createdDateTime lastModifiedDateTime version roleScopeTagIds"
+MANAGED_DEVICE_FIELDS = (
+    "azureADDeviceId operatingSystem osVersion managedDeviceOwnerType deviceEnrollmentType "
+    "complianceState isEncrypted lastSyncDateTime enrolledDateTime managementAgent"
+)
+INTUNE_BETA = "Requires an active Intune license. Microsoft Graph beta may change."
+INTUNE_LICENSE = "Requires an active Intune license."
+
+
+def intune(path, fields, *, beta=False, permission=INTUNE, **options):
+    version = "beta" if beta else "v1.0"
+    return Collector(
+        f"/{version}/deviceManagement/{path}",
+        permission,
+        fields,
+        limitation=INTUNE_BETA if beta else INTUNE_LICENSE,
+        **options,
+    )
+
+
 REGISTRY = {
     Domain.CONDITIONAL_ACCESS: entra(
         CA + "policies",
@@ -170,9 +203,16 @@ REGISTRY = {
     Domain.RESOURCE_PRINCIPAL: entra(
         "servicePrincipals/{object}",
         APP,
-        "displayName appId accountEnabled appRoles oauth2PermissionScopes",
+        RESOURCE_FIELDS,
         mode="object",
-        select="displayName appId accountEnabled appRoles oauth2PermissionScopes",
+        select=RESOURCE_FIELDS,
+    ),
+    Domain.RESOURCE_BY_APP: entra(
+        "servicePrincipals(appId='{object}')",
+        APP,
+        RESOURCE_FIELDS,
+        mode="object",
+        select=RESOURCE_FIELDS,
     ),
     Domain.APPLICATION_OWNERS: entra(
         "applications/{parent}/owners", APP, "@odata.type"
@@ -198,7 +238,13 @@ REGISTRY = {
     Domain.ROLE_DEFINITIONS: entra(
         DIRECTORY_ROLES + "roleDefinitions",
         ROLE,
-        "displayName templateId isBuiltIn isEnabled",
+        ROLE_DEFINITION_FIELDS,
+    ),
+    Domain.ROLE_DEFINITION: entra(
+        DIRECTORY_ROLES + "roleDefinitions/{object}",
+        ROLE,
+        ROLE_DEFINITION_FIELDS,
+        mode="object",
     ),
     Domain.ROLE_ASSIGNMENTS: entra(
         DIRECTORY_ROLES + "roleAssignments", ROLE, ROLE_ASSIGNMENT
@@ -292,10 +338,80 @@ REGISTRY = {
         CROSS,
         "tenantId " + CROSS_FIELDS,
     ),
-    Domain.DEVICE_CONFIGURATION: Collector(
-        "/v1.0/deviceManagement/deviceConfigurations", INTUNE, ""
+    Domain.DEVICE_CONFIGURATION: intune(
+        "deviceConfigurations",
+        INTUNE_METADATA
+        + " defenderRequireRealTimeMonitoring defenderRequireBehaviorMonitoring "
+        "defenderRequireCloudProtection defenderPotentiallyUnwantedAppAction defenderFilesAndFoldersToExclude "
+        "defenderProcessesToExclude defenderFileExtensionsToExclude firewallBlockStatefulFTP "
+        "encryptionRequireDeviceEncryption qualityUpdatesDeferralPeriodInDays featureUpdatesDeferralPeriodInDays "
+        "qualityUpdatesPaused featureUpdatesPaused",
     ),
-    Domain.DEVICE_COMPLIANCE: Collector(
-        "/v1.0/deviceManagement/deviceCompliancePolicies", INTUNE, "passwordRequired"
+    Domain.DEVICE_COMPLIANCE: intune(
+        "deviceCompliancePolicies",
+        INTUNE_METADATA + " passwordRequired passwordMinimumLength "
+        "passwordRequiredType osMinimumVersion osMaximumVersion storageRequireEncryption bitLockerEnabled "
+        "secureBootEnabled codeIntegrityEnabled activeFirewallRequired antivirusRequired antiSpywareRequired "
+        "defenderEnabled deviceThreatProtectionEnabled deviceThreatProtectionRequiredSecurityLevel "
+        "securityBlockJailbrokenDevicesRequired securityBlockRootedDevices",
+    ),
+    Domain.CATALOG_POLICIES: intune(
+        "configurationPolicies",
+        "name platforms technologies createdDateTime lastModifiedDateTime "
+        "settingCount roleScopeTagIds templateReference isAssigned",
+        beta=True,
+    ),
+    Domain.CATALOG_SETTINGS: intune(
+        "configurationPolicies/{parent}/settings",
+        "settingInstance",
+        beta=True,
+    ),
+    Domain.CATALOG_ASSIGNMENTS: intune(
+        "configurationPolicies/{parent}/assignments",
+        "assignmentTarget target",
+        beta=True,
+        evidence_category="assigned",
+    ),
+    Domain.CONFIG_ASSIGNMENTS: intune(
+        "deviceConfigurations/{parent}/assignments",
+        "target",
+        evidence_category="assigned",
+    ),
+    Domain.COMPLIANCE_ASSIGNMENTS: intune(
+        "deviceCompliancePolicies/{parent}/assignments",
+        "target",
+        evidence_category="assigned",
+    ),
+    Domain.CONFIG_STATUS: intune(
+        "deviceConfigurations/{parent}/deviceStatuses",
+        "status lastReportedDateTime",
+        evidence_category="deployment_reported",
+    ),
+    Domain.COMPLIANCE_STATUS: intune(
+        "deviceCompliancePolicies/{parent}/deviceStatuses",
+        "status lastReportedDateTime",
+        evidence_category="compliance_measured",
+    ),
+    Domain.ASSIGNMENT_FILTERS: intune(
+        "assignmentFilters",
+        "displayName platform rule roleScopeTags assignmentFilterManagementType "
+        "createdDateTime lastModifiedDateTime",
+        beta=True,
+    ),
+    Domain.ENTRA_DEVICES: entra(
+        "devices",
+        "Device.Read.All",
+        "deviceId operatingSystem operatingSystemVersion trustType "
+        "accountEnabled isManaged isCompliant approximateLastSignInDateTime",
+        select="deviceId operatingSystem operatingSystemVersion trustType accountEnabled "
+        "isManaged isCompliant approximateLastSignInDateTime",
+        evidence_category="device_inventory",
+    ),
+    Domain.MANAGED_DEVICES: intune(
+        "managedDevices",
+        MANAGED_DEVICE_FIELDS,
+        select=MANAGED_DEVICE_FIELDS,
+        permission="DeviceManagementManagedDevices.Read.All",
+        evidence_category="device_inventory",
     ),
 }

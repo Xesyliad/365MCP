@@ -16,6 +16,7 @@ class Kind(StrEnum):
     USER = "user"
     GROUP = "group"
     ROLE = "role_template"
+    ROLE_DEFINITION = "role_definition"
     APPLICATION = "application_id"
     PRINCIPAL = "service_principal"
     LOCATION = "named_location"
@@ -27,6 +28,12 @@ class Reference(BaseModel):
     model_config = ConfigDict(extra="forbid")
     kind: Kind
     object_id: ObjectID
+    delegated_scope_ids: Annotated[
+        list[ObjectID], Field(max_length=12, default_factory=list)
+    ]
+    delegated_scope_names: Annotated[
+        list[ObjectID], Field(max_length=12, default_factory=list)
+    ]
     app_role_ids: Annotated[list[ObjectID], Field(max_length=12, default_factory=list)]
 
 
@@ -34,7 +41,8 @@ TARGETS = {
     Kind.USER: (Domain.USERS, None),
     Kind.GROUP: (Domain.GROUPS, None),
     Kind.ROLE: (Domain.ROLE_DEFINITIONS, "templateId"),
-    Kind.APPLICATION: (Domain.SERVICE_PRINCIPALS, "appId"),
+    Kind.APPLICATION: (Domain.RESOURCE_BY_APP, None),
+    Kind.ROLE_DEFINITION: (Domain.ROLE_DEFINITION, None),
     Kind.PRINCIPAL: (Domain.RESOURCE_PRINCIPAL, None),
     Kind.LOCATION: (Domain.NAMED_LOCATIONS, None),
     Kind.STRENGTH: (Domain.AUTH_STRENGTHS, None),
@@ -162,6 +170,8 @@ async def resolve(graph: Graph, tenant_id, reference: Reference):
             reference.object_id,
             match_field=field,
             app_role_ids=tuple(reference.app_role_ids),
+            delegated_scope_ids=tuple(reference.delegated_scope_ids),
+            delegated_scope_names=tuple(reference.delegated_scope_names),
         )
     except ValueError:
         return {
@@ -176,31 +186,69 @@ async def resolve(graph: Graph, tenant_id, reference: Reference):
         "reference": reference.model_dump(mode="json"),
         "status": status,
         "collection": result.model_dump(mode="json"),
+        "delegated_permissions": permission_names(
+            result, reference.delegated_scope_ids, field="oauth2PermissionScopes"
+        )
+        + permission_names(
+            result,
+            reference.delegated_scope_names,
+            field="oauth2PermissionScopes",
+            match="value",
+        )
+        if reference.kind in (Kind.PRINCIPAL, Kind.APPLICATION)
+        else [],
         "application_permissions": permission_names(result, reference.app_role_ids)
         if reference.kind in (Kind.PRINCIPAL, Kind.APPLICATION)
         else [],
     }
 
 
-def permission_names(resource, ids):
-    by_id = {}
-    if resource.status == "complete" and resource.evidence:
-        entry = resource.evidence[0].configured
-        roles = entry.get("appRoles")
-        for role in roles if isinstance(roles, list) else []:
-            if isinstance(role, dict) and isinstance(role.get("id"), str):
-                by_id[role["id"]] = role
-    return [
-        {
-            "app_role_id": identifier,
-            "permission": by_id.get(identifier, {}).get("value"),
-            "enabled": by_id.get(identifier, {}).get("isEnabled"),
-            "status": "resolved"
-            if by_id.get(identifier, {}).get("value")
-            else "unresolved",
-        }
-        for identifier in ids
-    ]
+def permission_names(resource, ids, *, field="appRoles", match="id"):
+    entries = {}
+    state = "definition_unresolved"
+    if resource.limitation == "upstream_http_404":
+        state = "resource_not_found"
+    if resource.evidence:
+        evidence = resource.evidence[0]
+        definitions = evidence.configured.get(field)
+        if isinstance(definitions, list):
+            if field not in evidence.truncated_fields:
+                state = "definition_unknown"
+            for definition in definitions:
+                if isinstance(definition, dict) and isinstance(
+                    definition.get(match), str
+                ):
+                    key = definition[match]
+                    entries[key.lower() if match == "id" else key] = definition
+    results = []
+    for identifier in ids:
+        definition = entries.get(
+            identifier.lower() if match == "id" else identifier, {}
+        )
+        enabled = definition.get("isEnabled")
+        name = definition.get("value")
+        results.append(
+            {
+                (
+                    "app_role_id"
+                    if field == "appRoles"
+                    else f"scope_{'name' if match == 'value' else 'id'}"
+                ): identifier,
+                "permission": name,
+                "enabled": enabled,
+                "status": "resolved" if name else "unresolved",
+                "definition_state": (
+                    "enabled"
+                    if enabled is True
+                    else "disabled"
+                    if enabled is False
+                    else "enabled_state_unknown"
+                )
+                if name
+                else state,
+            }
+        )
+    return results
 
 
 async def inspect_user_targets(graph, tenant_id, policy, user_id):

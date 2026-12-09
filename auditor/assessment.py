@@ -85,7 +85,48 @@ PIM_REF = "https://learn.microsoft.com/en-us/entra/id-governance/privileged-iden
 APP_REF = "https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/manage-application-permissions"
 EXTERNAL_REF = "https://learn.microsoft.com/en-us/entra/external-id/external-collaboration-settings-configure"
 CONSENT_REF = "https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/configure-user-consent"
+CREDENTIAL_LIFETIME = {
+    "APP-CREDENTIAL-LIFETIME@1": Domain.APPLICATIONS,
+    "APP-PRINCIPAL-CREDENTIAL-LIFETIME@1": Domain.SERVICE_PRINCIPALS,
+}
+INTUNE_CONFIG_CHECKS = {
+    "INTUNE-DEFENDER-REALTIME@1": (
+        Domain.DEVICE_CONFIGURATION,
+        "defenderRequireRealTimeMonitoring",
+    ),
+    "INTUNE-DEFENDER-BEHAVIOUR@1": (
+        Domain.DEVICE_CONFIGURATION,
+        "defenderRequireBehaviorMonitoring",
+    ),
+    "INTUNE-DEFENDER-CLOUD@1": (
+        Domain.DEVICE_CONFIGURATION,
+        "defenderRequireCloudProtection",
+    ),
+    "INTUNE-COMPLIANCE-BITLOCKER@1": (Domain.DEVICE_COMPLIANCE, "bitLockerEnabled"),
+    "INTUNE-COMPLIANCE-SECURE-BOOT@1": (Domain.DEVICE_COMPLIANCE, "secureBootEnabled"),
+    "INTUNE-COMPLIANCE-FIREWALL@1": (
+        Domain.DEVICE_COMPLIANCE,
+        "activeFirewallRequired",
+    ),
+}
+INTUNE_REF = "https://learn.microsoft.com/en-us/intune/intune-service/protect/device-compliance-get-started"
 OBSERVATIONS = {
+    **{
+        name: Observation(
+            domain,
+            "Each credential validity period is within the selected limit.",
+            APP_REF,
+        )
+        for name, domain in CREDENTIAL_LIFETIME.items()
+    },
+    **{
+        name: Observation(
+            domain,
+            f"The selected profile explicitly configures {field} to true.",
+            INTUNE_REF,
+        )
+        for name, (domain, field) in INTUNE_CONFIG_CHECKS.items()
+    },
     "CA-STATE@2": Observation(
         Domain.CONDITIONAL_ACCESS, "The selected policy is enabled.", CA_REF
     ),
@@ -210,7 +251,7 @@ def required_grant(grants):
     return alternatives == 1
 
 
-def observe(control_id, result: Collection, dependency=None):
+def observe(control_id, result: Collection, dependency=None, credential_max_days=730):
     if control_id == "APP-OWNER@1":
         if result.evidence:
             return "pass", "At least one owner reference was observed."
@@ -374,6 +415,38 @@ def observe(control_id, result: Collection, dependency=None):
             "unknown",
             "Absence of an explicit exclusion in this projection cannot establish complete scope.",
         )
+    if control_id in INTUNE_CONFIG_CHECKS:
+        _, field = INTUNE_CONFIG_CHECKS[control_id]
+        value = config.get(field)
+        if type(value) is bool:
+            return (
+                "pass" if value else "fail"
+            ), f"The configured value of {field} is {value}."
+    if control_id in CREDENTIAL_LIFETIME:
+        incomplete = False
+        for field in ("keyCredentials", "passwordCredentials"):
+            credentials = config.get(field)
+            if not isinstance(credentials, list):
+                incomplete = True
+                continue
+            for credential in credentials:
+                if not isinstance(credential, dict):
+                    incomplete = True
+                    continue
+                start = timestamp(credential.get("startDateTime"))
+                end = timestamp(credential.get("endDateTime"))
+                if start is None or end is None or end < start:
+                    incomplete = True
+                elif (end - start).total_seconds() > credential_max_days * 86400:
+                    return (
+                        "fail",
+                        f"A {field} entry exceeds {credential_max_days} days of validity.",
+                    )
+        if not incomplete:
+            return (
+                "pass",
+                f"All observed credentials are within {credential_max_days} days of validity.",
+            )
     if control_id in {"APP-CREDENTIAL-EXPIRY@1", "APP-PRINCIPAL-CREDENTIAL-EXPIRY@1"}:
         keys, passwords = (
             config.get("keyCredentials"),
@@ -486,12 +559,12 @@ def observe(control_id, result: Collection, dependency=None):
     )
 
 
-def assess_observation(control_id, evidence, dependency=None):
+def assess_observation(control_id, evidence, dependency=None, credential_max_days=730):
     control = OBSERVATIONS[control_id]
     status, reason = (
         ("unknown", "The required evidence was incomplete or unavailable.")
         if evidence.status != "complete"
-        else observe(control_id, evidence, dependency)
+        else observe(control_id, evidence, dependency, credential_max_days)
     )
     sources = [evidence] if dependency is None else [evidence, dependency]
     return {
@@ -501,6 +574,7 @@ def assess_observation(control_id, evidence, dependency=None):
         "status": status,
         "reason": reason,
         "expectation": control.expectation,
+        "assessment_scope": "selected_object",
         "observation_type": "configured_condition",
         "actionable_finding": False,
         "confidence": "high_for_observed_property"

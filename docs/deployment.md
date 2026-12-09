@@ -44,3 +44,7 @@ docker compose --env-file /etc/365mcp/tenant1.env -p 365mcp-tenant1 up -d --buil
 ```
 
 Confirm authentication and compatibility first with an existing Conditional Access and Intune query. Then validate each approved Entra permission through a targeted collector. A running container can expose discovery and metadata even when Graph permissions for a collector are missing. Review the [permission matrix](permissions.md) before changing app grants. Use the [external acceptance prompt](acceptance.md) for read-only checks.
+
+## Phase 3 upgrade and rollback
+
+Preserve the existing environment file and tenant credential directory. Before upgrading, capture the running image ID and give it a local rollback tag. Build and start the new version with the existing Compose project and environment file. Check external connectivity and read-only evidence using the [Phase 3 acceptance prompt](acceptance-phase3.md). If rollback is required, stop the replacement service, retag the saved image to the Compose service image name, and run the original Compose invocation with `up -d --no-build`. Upgrades and rollback clear all in-memory jobs and continuations. The managed-device collector requires the optional administrator-approved grants documented in the permission matrix.

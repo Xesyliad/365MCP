@@ -30,3 +30,18 @@ The initial milestone had no Settings Catalog collector, assignment resolution, 
 | Reference resolution | Partial | Tenant-scoped object lookups and bounded transitive group membership. Group types identify dynamic membership. Policy comparison and user targeting report static observations. Hidden membership, conditional predicates and actual sign-in decisions require further evidence. |
 
 The previous workload table remains applicable to Intune and the other Microsoft 365 workloads. See the [Phase 2 MCP guide](mcp.md) for paging, evidence states and examples.
+
+## Phase 3 increment
+
+| Area | Implemented coverage | Remaining work |
+|---|---|---|
+| Resource permissions | Bounded targeted application role and delegated scope definitions, enabled state and tenant-local cache. Grants and requested permissions retain their own evidence sources. | Deleted definitions need historical corroboration. Bulk grant-to-definition and consent joins remain external. |
+| Inventory integrity | Smaller application pages, continuation across output and page budgets, duplicate detection, retry resumption and distinct inventory and property completeness indicators. | Nested property overflow is reported at the projected root. Recover other fields with selected projections. Nested arrays have no offset cursor. A Graph response above its byte ceiling is irrecoverably incomplete for that query. |
+| Directory roles and applications | Direct role-definition ID resolution alongside template lookup. Configurable key and secret lifetime observations preserve credential metadata only. | Principal classification, role scope joins, live assignment path analysis, duplicate app detection and optional sign-in evidence remain outstanding. |
+| Intune configuration and compliance | Traditional profile metadata and selected typed security, compliance and update-ring settings. Beta modern policy inventory includes Endpoint Security families available on that route, template references and nested settings. String-valued simple settings are withheld. | Setting definition names and option descriptions, reusable settings, rich custom/OMA-URI settings, ADMX, baseline defaults, modern compliance and platform-specific completeness remain outstanding. |
+| Assignments and status | Group, exclusion, all-user/all-device and filter references. Separate filter definitions, traditional device deployment and compliance status. | Filter evaluation, membership/applicability resolution, modern deployment, per-setting and user status, conflict analysis and independent enforcement remain outstanding. |
+| Intune device inventory | Bounded managed-device metadata with Entra device ID, OS, ownership, dates, management, enrolment, encryption and compliance. A separate Entra device collector supplies the correlation key and join type. | Entra device correlation, device health and management coverage conclusions, additional update policies, apps, enrolment and Intune RBAC remain outstanding. |
+| Controls | Three traditional Defender settings and three Windows compliance configuration checks. | Broader Endpoint Security controls, cross-workload correlation and authoritative compliance framework mappings remain outstanding. |
+| Orchestration | Explicit-target jobs, bounded pages, progress, cancellation and resume while state is retained. | Persistent snapshots, automatic target discovery, comprehensive audit profiles and permission preflight remain outstanding. |
+
+Use the [external acceptance prompt](acceptance-phase3.md) to verify these collectors against a configured tenant. Report unavailable endpoints and missing permissions separately from successful empty results.

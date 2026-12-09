@@ -177,7 +177,7 @@ def test_streamable_http_authorization_and_tool_validation():
                 },
             )
             assert result["isError"]
-            assert len((await rpc("tools/list", {}))["tools"]) == 7
+            assert len((await rpc("tools/list", {}))["tools"]) == 8
 
     asyncio.run(run())
 
@@ -264,8 +264,11 @@ def test_certificate_client_credentials(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "domain, expected",
     [
-        (Domain.DEVICE_CONFIGURATION, {}),
-        (Domain.DEVICE_COMPLIANCE, {"passwordRequired": False}),
+        (Domain.DEVICE_CONFIGURATION, {"displayName": "synthetic"}),
+        (
+            Domain.DEVICE_COMPLIANCE,
+            {"displayName": "synthetic", "passwordRequired": False},
+        ),
     ],
 )
 def test_intune_collectors(domain, expected):

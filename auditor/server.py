@@ -14,6 +14,7 @@ from starlette.responses import Response
 
 from auditor.assessment import (
     CONTROLS,
+    CREDENTIAL_LIFETIME,
     GRAPH_APP_ID,
     OBSERVATIONS,
     assess,
@@ -21,6 +22,7 @@ from auditor.assessment import (
 )
 from auditor.config import CertificateToken, Tenant
 from auditor.graph import Graph
+from auditor.jobs import AuditJobs, JobProfile, JobTarget
 from auditor.references import (
     ObjectID,
     Reference,
@@ -86,6 +88,8 @@ class Access:
                 )
             )
             extra = {"WWW-Authenticate": "Bearer"} if status == 401 else {}
+            if status == 429:
+                extra["Retry-After"] = "2"
             await Response(status_code=status, headers=extra)(scope, receive, send)
             return
 
@@ -130,6 +134,7 @@ class Access:
 
 
 def create_app(tenant: Tenant, graph: Graph):
+    jobs = AuditJobs(graph)
     host = f"{tenant.host}:{tenant.port}"
     mcp = FastMCP(
         "365MCP",
@@ -162,12 +167,21 @@ def create_app(tenant: Tenant, graph: Graph):
             "evidence_mode": "live",
             "schema_version": "2.0",
             "permission_status": "verified_by_collection",
+            "collection_limits": {
+                "objects_per_response": 50,
+                "upstream_pages_per_response": 6,
+                "continuation_ttl_seconds": 300,
+                "collection_deadline_seconds": 30,
+                "evidence_bytes_per_response": 100000,
+                "retry_attempts_per_graph_request": 3,
+            },
             "capabilities": [
                 "collector_discovery",
                 "opaque_continuation",
                 "reference_resolution",
                 "static_policy_comparison",
                 "versioned_controls",
+                "bounded_audit_jobs",
             ],
         }
 
@@ -182,7 +196,9 @@ def create_app(tenant: Tenant, graph: Graph):
                     "permission": entry.permission,
                     "source": entry.path,
                     "api_version": entry.version,
-                    "coverage": "configured_policy_projection",
+                    "coverage": "configured_policy_projection"
+                    if entry.evidence_category == "configured"
+                    else entry.evidence_category,
                     "mode": entry.mode,
                     "parent_id_required": "{parent}" in entry.path
                     or bool(entry.parent_filter),
@@ -201,7 +217,7 @@ def create_app(tenant: Tenant, graph: Graph):
                 "Microsoft 365 tenant-wide settings",
             ],
             "scope_resolution": "static_references_and_bounded_transitive_group_membership",
-            "deployment_and_effectiveness": "unimplemented",
+            "deployment_and_effectiveness": "legacy_intune_status_available_runtime_unverified",
             "controls": [*CONTROLS, *OBSERVATIONS],
             "control_domains": {
                 name: control.domain
@@ -343,14 +359,78 @@ def create_app(tenant: Tenant, graph: Graph):
         return await inspect_user_targets(graph, tenant_id, policy, user_id)
 
     @mcp.tool()
+    async def audit_job(
+        tenant_id: UUID,
+        action: Literal["start", "progress", "page", "resume", "cancel"],
+        job_id: UUID | None = None,
+        targets: Annotated[list[JobTarget], Field(min_length=1, max_length=12)]
+        | None = None,
+        profile: JobProfile = "security_configuration",
+        page_budget: Annotated[int, Field(ge=1, le=24)] = 12,
+        active_seconds: Annotated[int, Field(ge=1, le=90)] = 60,
+        page_index: Annotated[int, Field(ge=0, le=23)] | None = None,
+    ) -> dict[str, JsonValue]:
+        """Start or manage a bounded in-memory collection job for explicit targets."""
+        authorize(tenant_id)
+        if action == "start":
+            if targets is None or job_id is not None:
+                raise ValueError("Starting a job requires targets and no job ID")
+            job_id = jobs.start(
+                tenant_id, targets, profile, page_budget, active_seconds
+            )
+        elif job_id is None or targets is not None:
+            raise ValueError("This action requires a job ID and no targets")
+        job = jobs.get(tenant_id, job_id)
+        if action == "page":
+            if page_index is None or page_index >= len(job.results):
+                raise ValueError("Result page is not available")
+            return {
+                "job_id": str(job_id),
+                "page_index": page_index,
+                "collection": job.results[page_index].model_dump(mode="json"),
+            }
+        if action == "cancel":
+            jobs.cancel(job)
+        if action == "resume":
+            jobs.resume(job)
+        return {
+            "job_id": str(job_id),
+            "tenant_id": str(tenant_id),
+            "state": job.state,
+            "reason": job.reason,
+            "profile": job.profile,
+            "targets_finished": job.target_index,
+            "targets_requested": len(job.targets),
+            "evidence_pages": len(job.results),
+            "retry_after_seconds": max(0, job.resume_after - time.monotonic()),
+            "expires_in_seconds": max(0, job.expires - time.monotonic()),
+            "coverage": [
+                {
+                    "domain": result.domain,
+                    "source": result.source,
+                    "status": result.status,
+                    "limitation": result.limitation,
+                    "inventory_complete": result.inventory_complete,
+                    "projected_properties_complete": result.projected_properties_complete,
+                }
+                for result in job.results
+            ],
+        }
+
+    @mcp.tool()
     async def evaluate_control(
         tenant_id: UUID,
         control: str,
         object_id: ObjectID | None = None,
         parent_id: ObjectID | None = None,
+        credential_max_days: Annotated[int, Field(ge=1, le=36500)] | None = None,
     ) -> dict[str, JsonValue]:
         """Evaluate a versioned configuration observation using fresh evidence."""
         authorize(tenant_id)
+        if credential_max_days is not None and control not in CREDENTIAL_LIFETIME:
+            raise ValueError(
+                "The credential validity threshold requires a credential lifetime control"
+            )
         if control in CONTROLS:
             if object_id is None or parent_id is not None:
                 raise ValueError("This control requires an object ID")
@@ -422,7 +502,9 @@ def create_app(tenant: Tenant, graph: Graph):
                     match_field="appId",
                     app_role_ids=role_ids,
                 )
-        return assess_observation(control, result, dependency)
+        return assess_observation(
+            control, result, dependency, credential_max_days or 730
+        )
 
     return Access(mcp.streamable_http_app(), tenant)
 

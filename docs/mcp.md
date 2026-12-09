@@ -39,3 +39,35 @@ A continuation is valid for five minutes in one running tenant process. Send it 
 - Unsupported conclusion. The user can sign in without MFA. Other policies, runtime conditions and enforcement evidence still matter.
 
 The original `CA-STATE@1` and Intune control retain their existing response semantics. The newer versioned observations use `pass`, `fail`, `unknown` or `not_applicable`. A fail is an observed baseline mismatch for the selected object. Corroborate applicability, business exceptions and impact before raising a finding.
+
+## Phase 3 increment
+
+Evidence schema remains `2.0` with additive properties. `inventory_complete` means that the end of the scoped inventory was reached. `projected_properties_complete` means the requested projection completed throughout that cursor chain. The full inventory is the union of the pages in that chain. `duplicates_skipped` reports repeated IDs encountered on the current response. Graph paging provides live results and can observe upstream changes during a chain.
+
+Send `continuation` with the same tenant, domain, parent, object and projection. The object limit can change between pages. Handles expire in five minutes and can be evicted earlier under per-process memory limits. Restart from the original query after expiry. Retry transient failures after `retry_after_seconds` when supplied. MCP admission failures use HTTP 429 and a Retry-After header. Graph uses three bounded attempts with jitter when Microsoft supplies no interval. Individual rows retain `truncated_fields` and property states. Selected fields can recover output-budget losses. Application permission definitions are available through targeted lookup when the catalogue cannot fit an inventory record. General nested lists beyond projection bounds require another supported query or remain incomplete.
+
+Use `resolve_references` with `kind: service_principal` for a resource object ID or `kind: application_id` for its application ID. Supply `app_role_ids`, `delegated_scope_ids` or `delegated_scope_names`. Definitions describe permissions exposed by the resource. Corroborate grants using app role assignments or delegated grants. For delegated grants, inspect `consentType` and `principalId`. Missing definitions and missing resource objects are distinct. Permission definition cache entries have a five-minute TTL and retain the original record timestamp and request ID. Restarting invalidates the cache. Use `kind: role_definition` with assignment `roleDefinitionId`; `role_template` continues to use template ID.
+
+For Intune, first list `intune.configuration_policies`. Pass a policy object ID as `parent_id` to `intune.configuration_policy_settings` and `intune.configuration_policy_assignments`. Setting definition IDs and typed choice, group, integer and boolean structure are retained. Simple strings may contain secrets and are withheld with a partial-property marker. Traditional assignment and status collectors take the corresponding legacy configuration or compliance policy ID. Inspect `evidence_category` to distinguish configured evidence from assignment and device reports.
+
+Use `evaluate_control` with `APP-CREDENTIAL-LIFETIME@1` or `APP-PRINCIPAL-CREDENTIAL-LIFETIME@1` and `credential_max_days` to apply a local validity threshold. The default is 730 days. Intune configuration control results apply to the selected policy and include its evidence references. See `get_audit_coverage` for current control IDs and supported fields.
+
+### Audit jobs
+
+Start a job with `audit_job` and an explicit bounded target list.
+
+```json
+{
+  "tenant_id": "<tenant UUID>",
+  "action": "start",
+  "profile": "security_configuration",
+  "targets": [
+    {"domain": "entra.conditional_access"},
+    {"domain": "intune.device_compliance"}
+  ],
+  "page_budget": 12,
+  "active_seconds": 60
+}
+```
+
+Use `action: progress` with the returned job ID, then `action: page` with a zero-based `page_index` to retrieve an available page. The inventory profile selects summary projections. Security configuration and targeted investigation use default projections. Include an explicit `object_id` for targeted lookup and `parent_id` for child collectors. Jobs are serialized in each tenant process. Use `cancel` to interrupt a job and `resume` to continue from its last retained cursor. Wait until any reported retry interval elapses. A resume has a fresh active-time budget and shares the original page budget. Job state expires after ten minutes and disappears on restart. Graph cursors can expire or be evicted earlier. No historical snapshots are retained.

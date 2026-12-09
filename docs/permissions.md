@@ -40,3 +40,17 @@ Routes are relative to `https://graph.microsoft.com/v1.0` unless marked beta.
 | Default and partner cross-tenant settings | `/policies/crossTenantAccessPolicy/{default,partners}` | [Policy.Read.All](https://learn.microsoft.com/en-us/graph/api/crosstenantaccesspolicyconfigurationdefault-get?view=graph-rest-1.0) |
 
 PIM and registration reporting depend on tenant entitlement. Collection errors alone do not distinguish licensing, consent, service configuration, or propagation delays. Delegated grant scope names arrive in Graph's `scope` property. For application role GUIDs, resolve against the resource service principal's `appRoles`, including for Microsoft Graph itself.
+
+## Phase 3 increment
+
+| Evidence | GET routes | Application permission |
+|---|---|---|
+| Targeted resource permission definitions | `/servicePrincipals/{id}`, `/servicePrincipals(appId='{id}')` | [Application.Read.All](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-get?view=graph-rest-1.0) |
+| Targeted directory role definition | `/roleManagement/directory/roleDefinitions/{id}` | [RoleManagement.Read.Directory](https://learn.microsoft.com/en-us/graph/api/unifiedroledefinition-get?view=graph-rest-1.0) |
+| Modern configuration inventory, settings and assignments | **Beta** `/deviceManagement/configurationPolicies`, `/deviceManagement/configurationPolicies/{id}/{settings,assignments}` | [DeviceManagementConfiguration.Read.All](https://learn.microsoft.com/en-us/graph/api/resources/intune-deviceconfigv2-devicemanagementconfigurationpolicy?view=graph-rest-beta) |
+| Traditional configuration and compliance assignments and reported device status | `/deviceManagement/{deviceConfigurations,deviceCompliancePolicies}/{id}/{assignments,deviceStatuses}` | [DeviceManagementConfiguration.Read.All](https://learn.microsoft.com/en-us/graph/api/intune-deviceconfig-deviceconfigurationdevicestatus-list?view=graph-rest-1.0) |
+| Managed device inventory | `/deviceManagement/managedDevices` | [DeviceManagementManagedDevices.Read.All](https://learn.microsoft.com/en-us/graph/api/intune-devices-manageddevice-list?view=graph-rest-1.0) |
+| Assignment filter definitions | **Beta** `/deviceManagement/assignmentFilters` | [DeviceManagementConfiguration.Read.All](https://learn.microsoft.com/en-us/graph/api/intune-policyset-deviceandappmanagementassignmentfilter-list?view=graph-rest-beta) |
+| Entra device inventory | `/devices` | [Device.Read.All](https://learn.microsoft.com/en-us/graph/api/device-list?view=graph-rest-1.0) |
+
+Device inventories introduce two optional application permissions. A tenant administrator must consent to `DeviceManagementManagedDevices.Read.All` and `Device.Read.All` if the corresponding grants are absent. The other rows reuse the documented permissions. All Intune routes require active tenant Intune entitlement. Beta contracts may change. Successful collection independently establishes service access for that route. An access failure alone cannot distinguish consent, entitlement and service configuration.

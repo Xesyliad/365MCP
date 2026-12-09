@@ -17,3 +17,9 @@ The registry now defines list, singleton, expanded-collection and fixed-template
 Live pagination state holds at most 128 opaque continuations per tenant process for up to five minutes of validity. Each carries an upstream URL and offset bound to the exact tenant, collector, parent, filter and projection scope. Graph continuation URLs must match the original Microsoft host, route and server-controlled query. Continuations are lost on restart. Evidence remains live and unpersisted.
 
 The legacy per-user MFA setting uses an isolated Microsoft Graph beta reader with method-specific scope and the same safety boundaries as v1.0. This endpoint can change independently of the stable collectors.
+
+## Phase 3 evidence integrity and jobs
+
+Collections separately report traversal of a scoped inventory and completeness of the requested property projection. Cursors track emitted source IDs and upstream page URLs across responses within bounded storage. Graph access shares process-level request concurrency and a separate Intune limit. Transient failures retain partial results and an opaque resume cursor. Targeted permission lookups keep a small process-local resource cache keyed by tenant and resource route. Its records preserve original request provenance and expire after five minutes.
+
+Explicit collector targets drive in-memory jobs using the same Graph reader and projections as individual calls. Four jobs can be retained in a tenant process, each with a maximum of 24 evidence pages. One job executes at a time. Jobs expire after ten minutes. Container restart clears jobs, cursors and permission caches. Persistent historical snapshots remain outside this increment.

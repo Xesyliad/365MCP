@@ -316,3 +316,272 @@ def test_application_privilege_combination_requires_resolved_names():
         assess_observation("APP-PRIVILEGE-COMBINATION@1", grants, dependency)["status"]
         == "unknown"
     )
+
+
+def test_large_permission_catalogue_cached_per_tenant_with_delegated_resolution():
+    import json
+
+    calls = 0
+    role = str(OTHER)
+    scope = str(TENANT)
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        assert request.url.path == f"/v1.0/servicePrincipals/{POLICY}"
+        roles = [
+            {"id": f"role-{index}", "description": "x" * 1100} for index in range(550)
+        ] + [{"id": role, "value": "Synthetic.Read", "isEnabled": False}]
+        result = {
+            "id": str(POLICY),
+            "appRoles": roles,
+            "oauth2PermissionScopes": [
+                {"id": scope, "value": "Sample.Read", "isEnabled": True}
+            ],
+        }
+        return httpx.Response(200, stream=httpx.ByteStream(json.dumps(result).encode()))
+
+    async def run():
+        graph = mocked(handler)
+        reference = Reference(
+            kind="service_principal",
+            object_id=str(POLICY),
+            app_role_ids=[role],
+            delegated_scope_names=["Sample.Read"],
+        )
+        first = await resolve(graph, TENANT, reference)
+        second = await resolve(graph, TENANT, reference)
+        assert calls == 1
+        assert first["collection"]["evidence"] == second["collection"]["evidence"]
+        assert first["application_permissions"][0]["definition_state"] == "disabled"
+        assert first["delegated_permissions"][0]["permission"] == "Sample.Read"
+        assert len(first["collection"]["evidence"][0]["configured"]["appRoles"]) == 1
+        await resolve(graph, OTHER, reference)
+        assert calls == 2
+
+    asyncio.run(run())
+
+
+def test_resume_after_throttle_retains_inventory_and_projection_completeness():
+    domain = Domain.SERVICE_PRINCIPALS
+    throttled = True
+    first_id, second_id = str(POLICY), str(OTHER)
+
+    def handler(request):
+        nonlocal throttled
+        if "$skiptoken" in request.url.params:
+            if throttled:
+                throttled = False
+                return httpx.Response(429, headers={"Retry-After": "10"})
+            return page([{"id": first_id}, {"id": second_id}])
+        assert request.url.params["$top"] == "10"
+        query = str(
+            httpx.QueryParams(
+                {"$select": request.url.params["$select"], "$skiptoken": "next"}
+            )
+        )
+        return page(
+            [{"id": first_id, "appRoles": [{"id": str(n)} for n in range(101)]}],
+            f"https://graph.microsoft.com{REGISTRY[domain].path}?{query}",
+        )
+
+    async def run():
+        graph = mocked(handler)
+        first = await graph.collect(TENANT, domain, 25, None)
+        assert first.retryable and first.retry_after_seconds == 10
+        assert first.continuation and not first.inventory_complete
+        second = await graph.collect(
+            TENANT, domain, 25, None, continuation=first.continuation
+        )
+        assert second.inventory_complete and not second.projected_properties_complete
+        assert second.duplicates_skipped == 1
+        assert [row.object_id for row in second.evidence] == [second_id]
+
+    asyncio.run(run())
+
+
+def test_intune_settings_preserve_nested_choices_and_withhold_secret_values():
+    from auditor.projection import configured
+
+    graph = mocked(
+        lambda request: page(
+            [
+                {
+                    "id": str(POLICY),
+                    "settingInstance": {
+                        "settingDefinitionId": "synthetic_parent",
+                        "choiceSettingValue": {
+                            "value": "synthetic_parent_enabled",
+                            "children": [
+                                {
+                                    "settingDefinitionId": "synthetic_child",
+                                    "simpleSettingValue": {
+                                        "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                                        "value": 5,
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                }
+            ]
+        )
+    )
+    result = collect(graph, Domain.CATALOG_SETTINGS, parent_id=str(OTHER))
+    assert result.status == "complete"
+    assert result.api_version == "beta" and result.workload == "Intune"
+    choice = result.evidence[0].configured["settingInstance"]["choiceSettingValue"]
+    assert choice["value"] == "synthetic_parent_enabled"
+    assert choice["children"][0]["simpleSettingValue"]["value"] == 5
+    data, truncated = configured(
+        Domain.CATALOG_SETTINGS,
+        {
+            "settingInstance": {
+                "simpleSettingValue": {"value": "opaque synthetic secret"}
+            },
+        },
+        "settingInstance",
+    )
+    assert "settingInstance" in truncated
+    assert "opaque synthetic secret" not in str(data)
+
+
+def test_intune_assignments_and_compliance_measurements_have_distinct_categories():
+    graph = mocked(
+        lambda request: page(
+            [
+                {
+                    "id": str(POLICY),
+                    "target": {
+                        "@odata.type": "#microsoft.graph.exclusionGroupAssignmentTarget",
+                        "groupId": str(OTHER),
+                        "deviceAndAppManagementAssignmentFilterType": "exclude",
+                    },
+                    "status": "nonCompliant",
+                    "deviceDisplayName": "synthetic private name",
+                }
+            ]
+        )
+    )
+    assigned = collect(graph, Domain.COMPLIANCE_ASSIGNMENTS, parent_id=str(OTHER))
+    measured = collect(graph, Domain.COMPLIANCE_STATUS, parent_id=str(OTHER))
+    assert assigned.evidence_category == "assigned"
+    assert assigned.evidence[0].configured["target"]["groupId"] == str(OTHER)
+    assert measured.evidence_category == "compliance_measured"
+    assert measured.evidence[0].configured == {"status": "nonCompliant"}
+
+
+def test_credential_lifetime_control_uses_configurable_duration():
+    result = collect(
+        mocked(
+            lambda request: page(
+                [
+                    {
+                        "id": str(POLICY),
+                        "keyCredentials": [
+                            {
+                                "startDateTime": "2024-01-01T00:00:00Z",
+                                "endDateTime": "2083-01-01T00:00:00Z",
+                            }
+                        ],
+                        "passwordCredentials": [],
+                    }
+                ]
+            )
+        ),
+        Domain.APPLICATIONS,
+        POLICY,
+    )
+    assert assess_observation("APP-CREDENTIAL-LIFETIME@1", result)["status"] == "fail"
+    assert (
+        assess_observation(
+            "APP-CREDENTIAL-LIFETIME@1", result, credential_max_days=36500
+        )["status"]
+        == "pass"
+    )
+
+
+def test_audit_job_cancellation_resumption_bounded_pages_and_tenant_isolation():
+    from auditor.jobs import AuditJobs, JobTarget
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handler(request):
+        if request.url.path == REGISTRY[Domain.DEVICE_COMPLIANCE].path:
+            entered.set()
+            await release.wait()
+        return page([{"id": str(POLICY), "passwordRequired": True}])
+
+    async def run():
+        graph = Graph(lambda: "synthetic", httpx.MockTransport(handler))
+        jobs = AuditJobs(graph)
+        job_id = jobs.start(
+            TENANT,
+            [
+                JobTarget(domain=Domain.CONDITIONAL_ACCESS),
+                JobTarget(domain=Domain.DEVICE_COMPLIANCE),
+            ],
+            "security_configuration",
+            2,
+            10,
+        )
+        job = jobs.get(TENANT, job_id)
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert len(job.results) == 1
+        with pytest.raises(ValueError, match="Invalid or expired"):
+            jobs.get(OTHER, job_id)
+        jobs.cancel(job)
+        with pytest.raises(asyncio.CancelledError):
+            await job.task
+        assert job.state == "cancelled"
+        release.set()
+        jobs.resume(job)
+        await job.task
+        assert job.state == "complete"
+        assert [result.domain for result in job.results] == [
+            Domain.CONDITIONAL_ACCESS,
+            Domain.DEVICE_COMPLIANCE,
+        ]
+
+    asyncio.run(run())
+
+
+def test_intune_filters_preserve_rules_as_untrusted_evidence():
+    def handler(request):
+        assert request.url.path == "/beta/deviceManagement/assignmentFilters"
+        return page(
+            [
+                {
+                    "id": str(POLICY),
+                    "rule": '(device.deviceOwnership -eq "Corporate")',
+                    "description": "omit this",
+                }
+            ]
+        )
+
+    result = collect(mocked(handler), Domain.ASSIGNMENT_FILTERS)
+    assert result.status == "complete"
+    assert result.evidence[0].configured == {
+        "rule": '(device.deviceOwnership -eq "Corporate")'
+    }
+    assert result.evidence[0].untrusted_text
+
+
+def test_entra_device_projection_retains_correlation_key():
+    def handler(request):
+        assert request.url.path == "/v1.0/devices"
+        assert "deviceId" in request.url.params["$select"]
+        return page(
+            [
+                {
+                    "id": str(POLICY),
+                    "deviceId": str(OTHER),
+                    "extensionAttributes": {"extensionAttribute1": "omit"},
+                }
+            ]
+        )
+
+    result = collect(mocked(handler), Domain.ENTRA_DEVICES)
+    assert result.evidence_category == "device_inventory"
+    assert result.evidence[0].configured == {"deviceId": str(OTHER)}

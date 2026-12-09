@@ -1,5 +1,6 @@
 """Bounded, allowlisted projections of untrusted Microsoft Graph objects."""
 
+import math
 import re
 import unicodedata
 
@@ -74,6 +75,27 @@ NESTED_FIELDS = {
     "usersAndGroups": "accessType targets",
     "targets": "target targetType",
 }
+SETTING_INSTANCE = (
+    "@odata.type settingDefinitionId settingInstanceTemplateReference choiceSettingValue simpleSettingValue "
+    "choiceSettingCollectionValue simpleSettingCollectionValue groupSettingCollectionValue groupSettingValue"
+)
+SETTING_VALUE = "@odata.type value children settingValueTemplateReference"
+NESTED_FIELDS.update(
+    {
+        "settingInstance": SETTING_INSTANCE,
+        "children": SETTING_INSTANCE,
+        "choiceSettingValue": SETTING_VALUE,
+        "choiceSettingCollectionValue": SETTING_VALUE,
+        "simpleSettingValue": SETTING_VALUE,
+        "simpleSettingCollectionValue": SETTING_VALUE,
+        "groupSettingCollectionValue": SETTING_VALUE,
+        "groupSettingValue": SETTING_VALUE,
+        "settingInstanceTemplateReference": "settingInstanceTemplateId",
+        "settingValueTemplateReference": "settingValueTemplateId useTemplateDefault",
+        "templateReference": "templateId templateFamily templateDisplayName templateDisplayVersion",
+        "assignmentTarget": "@odata.type groupId collectionId deviceAndAppManagementAssignmentFilterType deviceAndAppManagementAssignmentFilterId",
+    }
+)
 for key in (
     "b2bCollaborationInbound",
     "b2bCollaborationOutbound",
@@ -83,7 +105,7 @@ for key in (
     NESTED_FIELDS[key] = "usersAndGroups applications"
 
 
-def project(item, fields, truncated, parent=""):
+def project(item, fields, truncated, parent="", depth=0):
     result = {}
     for key in fields.split():
         if key not in item:
@@ -91,23 +113,47 @@ def project(item, fields, truncated, parent=""):
         nested = NESTED_FIELDS.get(key, "")
         if key == "applications" and parent != "conditions":
             nested = "accessType targets"
-        result[key] = bounded(item[key], nested, truncated, key)
+        if (
+            key == "target"
+            and parent == ""
+            and (isinstance(item[key], dict) and "@odata.type" in item[key])
+        ):
+            nested = NESTED_FIELDS["assignmentTarget"]
+        if key == "value" and parent in {
+            "simpleSettingValue",
+            "simpleSettingCollectionValue",
+        }:
+            raw = item[key]
+            if isinstance(raw, str) or str(
+                item.get("@odata.type", "")
+            ).lower().endswith("secretsettingvalue"):
+                truncated.add(key)
+                continue
+        field_truncations = set()
+        result[key] = bounded(item[key], nested, field_truncations, key, depth)
+        if field_truncations:
+            truncated.update(field_truncations)
+            truncated.add(key)
     return result
 
 
-def bounded(value, fields, truncated, key):
+def bounded(value, fields, truncated, key, depth):
     if isinstance(value, dict):
-        if not fields:
+        if not fields or depth >= 12:
             truncated.add(key)
             return None
-        return project(value, fields, truncated, key)
+        if (key in SETTING_INSTANCE.split() or key == "settingInstance") and (
+            set(value) - set(fields.split())
+        ):
+            truncated.add(key)
+        return project(value, fields, truncated, key, depth + 1)
     if isinstance(value, list):
         if len(value) > MAX_VALUES or any(
             isinstance(element, list) for element in value[:MAX_VALUES]
         ):
             truncated.add(key)
         return [
-            bounded(element, fields, truncated, key)
+            bounded(element, fields, truncated, key, depth + 1)
             for element in value[:MAX_VALUES]
             if not isinstance(element, list)
         ]
@@ -119,7 +165,7 @@ def bounded(value, fields, truncated, key):
             for char in value[:MAX_TEXT]
             if unicodedata.category(char) not in {"Cc", "Cf", "Cs"}
         )
-    if isinstance(value, float):
+    if isinstance(value, float) and not math.isfinite(value):
         truncated.add(key)
         return None
     return value
