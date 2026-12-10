@@ -13,6 +13,7 @@ from auditor.graph import Graph
 from auditor.planning import RESOURCE_IDS
 from auditor.registry import REGISTRY, Domain, Provider
 
+TIMESTAMP_TOLERANCE_SECONDS = 330
 BACKOFF = (1, 2, 4, 8, 16, 30)
 TEMPORARY_TOKEN_ERRORS = {"temporarily_unavailable", "server_error", "invalid_client"}
 AMBIGUOUS_DENIALS = {
@@ -43,7 +44,7 @@ class TokenTimingSession(DirectSession):
             except (ValueError, OverflowError, TypeError):
                 server_clock = None
             self.last_exchange = {
-                "broker_request_started_unix": round(started, 3),
+                "broker_request_started_unix": started,
                 "broker_response_received_unix": round(completed, 3),
                 "entra_response_date_unix": server_clock,
                 "entra_date_minus_broker_midpoint_seconds": (
@@ -108,8 +109,21 @@ def application_token(
         value = claims.get(name)
         return value if type(value) is int and 0 <= value <= 253402300799 else None
 
+    nbf = timestamp("nbf")
+    request_started = (acquisition or {}).get("broker_request_started_unix")
+    freshness_reference = (
+        max(created, request_started) if request_started is not None else created
+    )
     timestamps = {
         "application_creation_reference_unix": created,
+        "timestamp_freshness_reference_unix": freshness_reference,
+        "timestamp_tolerance_seconds": TIMESTAMP_TOLERANCE_SECONDS,
+        "timestamp_tolerance_applied": type(issued) is int
+        and (
+            freshness_reference - TIMESTAMP_TOLERANCE_SECONDS
+            <= issued
+            < freshness_reference
+        ),
         "token_iat_unix": timestamp("iat"),
         "token_nbf_unix": timestamp("nbf"),
         "token_exp_unix": timestamp("exp"),
@@ -125,13 +139,16 @@ def application_token(
         type(expiration) is not int
         or type(issued) is not int
         or expiration <= broker_now
+        or expiration <= issued
+        or issued > broker_now + 5
+        or ("nbf" in claims and (nbf is None or nbf > broker_now or nbf >= expiration))
     ):
         raise ReadinessError(
             "token_expired_or_invalid", retryable=True, token_timing=timestamps
         )
-    if issued < created:
+    if issued < freshness_reference - TIMESTAMP_TOLERANCE_SECONDS:
         raise ReadinessError(
-            "token_predates_temporary_application",
+            "token_timestamp_outside_tolerance",
             retryable=True,
             token_timing=timestamps,
         )
@@ -142,10 +159,12 @@ def application_token(
         raise ReadinessError("invalid_role_claims")
     roles = set(raw_roles)
     if roles - expected_roles:
-        raise ReadinessError("unexpected_token_roles")
+        raise ReadinessError("unexpected_token_roles", token_timing=timestamps)
     if expected_roles - roles:
-        raise ReadinessError("expected_token_roles_missing", retryable=True)
-    return token
+        raise ReadinessError(
+            "expected_token_roles_missing", retryable=True, token_timing=timestamps
+        )
+    return timestamps
 
 
 async def probe_domain(tenant, domain, token):
@@ -171,6 +190,7 @@ async def wait_for_readiness(
         attempt = index + 1
         scope_only = []
         verified_probes = []
+        token_timing = {}
         provider = None
         try:
             # A fresh MSAL client with an empty token cache for every attempt.
@@ -182,6 +202,9 @@ async def wait_for_readiness(
                     for item in permissions
                     if item["provider"] == provider
                 }
+                transport = getattr(audit, "token_timing_transport", None)
+                if transport is not None:
+                    transport.last_exchange = None
                 response = await asyncio.to_thread(
                     audit.acquire_token_for_client,
                     scopes=[f"{provider.audience}/.default"],
@@ -204,20 +227,29 @@ async def wait_for_readiness(
                 source = response.get("token_source")
                 if source not in ("cache", "identity_provider", "broker"):
                     source = None
-                exchange = getattr(
-                    getattr(audit, "token_timing_transport", None),
-                    "last_exchange",
-                    None,
+                exchange = getattr(transport, "last_exchange", None)
+                exchange = exchange if isinstance(exchange, dict) else {}
+                request_started = exchange.get("broker_request_started_unix")
+                roles_verified = record.get("roles_verified_at_unix")
+                acquisition = {
+                    "msal_token_source": source,
+                    "role_assignments_verified_unix": roles_verified,
+                } | exchange
+                if (
+                    source != "identity_provider"
+                    or type(request_started) not in (int, float)
+                    or type(roles_verified) not in (int, float)
+                    or not roles_verified <= request_started <= time.time()
+                ):
+                    raise ReadinessError(
+                        "fresh_post_grant_identity_provider_exchange_required",
+                        retryable=True,
+                        token_timing=acquisition,
+                    )
+                timing = application_token(
+                    raw, tenant, record, provider, required, acquisition=acquisition
                 )
-                token = application_token(
-                    raw,
-                    tenant,
-                    record,
-                    provider,
-                    required,
-                    acquisition={"msal_token_source": source}
-                    | (exchange if source == "identity_provider" and exchange else {}),
-                )
+                token_timing[provider] = timing
                 for permission in (
                     item for item in permissions if item["provider"] == provider
                 ):
@@ -236,7 +268,7 @@ async def wait_for_readiness(
                         scope_only.extend(candidates)
                         continue
                     domain = eligible[0]
-                    observation = await probe(tenant, domain, token)
+                    observation = await probe(tenant, domain, raw)
                     if observation.limitation == "permission_or_service_access_denied":
                         code = (observation.upstream_error_code or "").lower()
                         ambiguous = (
@@ -249,6 +281,7 @@ async def wait_for_readiness(
                             else "permanent_provider_denial",
                             retryable=ambiguous,
                             domain=domain,
+                            token_timing=timing,
                             graph_error_code=observation.upstream_error_code,
                             http_status=observation.upstream_http_status,
                             request_ids=[
@@ -266,6 +299,7 @@ async def wait_for_readiness(
                             "provider_probe_failed",
                             retryable=observation.retryable,
                             domain=domain,
+                            token_timing=timing,
                             graph_error_code=observation.upstream_error_code,
                             http_status=observation.upstream_http_status,
                             request_ids=[
@@ -278,11 +312,19 @@ async def wait_for_readiness(
                     verified_probes.append(
                         {
                             "domain": domain,
+                            "provider": provider,
                             "request_ids": [
                                 str(value) for value in observation.request_ids
                             ],
                         }
                     )
+            probed_providers = {item["provider"] for item in verified_probes}
+            if {item["provider"] for item in permissions} - probed_providers:
+                raise ReadinessError(
+                    "readiness_probe_unavailable",
+                    claims_only_domains=scope_only,
+                    token_timing_by_provider=token_timing,
+                )
             if not active():
                 raise ReadinessError("audit_session_ended")
             publish(
@@ -291,6 +333,7 @@ async def wait_for_readiness(
                     "attempt": attempt,
                     "claims_only_domains": scope_only,
                     "verified_probes": verified_probes,
+                    "token_timing_by_provider": token_timing,
                     "last_retry": last_retry,
                 }
             )

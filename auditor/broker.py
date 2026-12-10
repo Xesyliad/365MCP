@@ -352,9 +352,8 @@ def create_broker(
                 for item in session.permissions
                 if item["provider"] == provider
             }
-            access_token = application_token(
-                token["access_token"], session.tenant, record, provider, roles
-            )
+            access_token = token["access_token"]
+            application_token(access_token, session.tenant, record, provider, roles)
             return JSONResponse({"access_token": access_token}, headers=HEADERS)
         except (ValueError, KeyError, OSError):
             return JSONResponse(

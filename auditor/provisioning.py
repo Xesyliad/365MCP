@@ -260,6 +260,7 @@ class MicrosoftOperations:
             or len(actual["value"]) != len(grants)
         ):
             raise ValueError("Temporary identity permissions could not be verified")
+        record["roles_verified_at_unix"] = datetime.now(UTC).timestamp()
         record["state"] = "checking_permissions"
         journal.put(tenant, session, record)
         return record, keys
