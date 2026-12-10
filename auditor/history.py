@@ -271,14 +271,84 @@ def filtered_pages(pages, domain=None, search=None):
             )
 
 
+SHARING_CAPABILITIES = {
+    "disabled",
+    "externalUserSharingOnly",
+    "externalUserAndGuestSharing",
+    "existingExternalUserSharingOnly",
+}
+
+
+def sharepoint_findings(row, index, domain, related_domains):
+    values = row["configured"]
+    truncated = set(row.get("truncated_fields", []))
+    property_states = row.get("property_states", {})
+    checks = (
+        (
+            "SPO-ANONYMOUS-SHARING-CONFIGURED@1",
+            "sharingCapability",
+            SHARING_CAPABILITIES,
+        ),
+        ("SPO-GUEST-RESHARING-CONFIGURED@1", "isResharingByExternalUsersEnabled", None),
+        (
+            "SPO-DOMAIN-RESTRICTIONS-CONFIGURED@1",
+            "sharingDomainRestrictionMode",
+            {"none", "allowList", "blockList"},
+        ),
+        ("SPO-LEGACY-AUTH-CONFIGURED@1", "isLegacyAuthProtocolsEnabled", None),
+        ("SPO-IDLE-SIGNOUT-CONFIGURED@1", "idleSessionSignOut", None),
+        (
+            "OD-SYNC-RESTRICTIONS-CONFIGURED@1",
+            "isUnmanagedSyncAppForTenantRestricted",
+            None,
+        ),
+        (
+            "SPO-INVITED-IDENTITY-MATCH-CONFIGURED@1",
+            "isRequireAcceptingUserToMatchInvitedUserEnabled",
+            None,
+        ),
+    )
+    for rule, field, choices in checks:
+        value = values.get(field)
+        if field == "idleSessionSignOut":
+            value = (
+                value.get("isEnabled")
+                if isinstance(value, dict) and "isEnabled" not in truncated
+                else None
+            )
+        known = (
+            field not in truncated
+            and property_states.get(field, "configured") == "configured"
+            and (
+                isinstance(value, str) and value in choices
+                if choices
+                else type(value) is bool
+            )
+        )
+        yield {
+            "control_id": rule,
+            "confidence": "observed_property" if known else "unknown",
+            "applicability": "tenant_configured_policy",
+            "configured_property": field,
+            "configured_value": value if known else None,
+            "status": "observed" if known else "unknown",
+            "effective_enforcement": "unverified",
+            "related_collected_domains": related_domains,
+            "coverage_limitations": [
+                "Tenant configuration only. Site and OneDrive overrides, Entra guest controls and Teams-connected sites can affect sharing. No runtime enforcement or actual exposure was assessed."
+            ],
+            "evidence_reference": {
+                "page_index": index,
+                "domain": domain,
+                "object_id": row["object_id"],
+                "request_id": row.get("request_id"),
+            },
+        }
+
+
 def snapshot_findings(snapshot):
     """Report observed conditions with stable references and explicit scope."""
     rules = {
-        "sharepoint.tenant_settings": (
-            "SPO-ANONYMOUS-SHARING-CONFIGURED@1",
-            "sharingCapability",
-            "externalUserAndGuestSharing",
-        ),
         "entra.conditional_access": (
             "CA-REPORT-ONLY@1",
             "state",
@@ -296,11 +366,28 @@ def snapshot_findings(snapshot):
             True,
         ),
     }
+    related_domains = sorted(
+        {
+            page["collection"]["domain"]
+            for page in snapshot["pages"]
+            if page["collection"]["evidence"]
+            and page["collection"]["domain"]
+            in {
+                "entra.conditional_access",
+                "entra.cross_tenant_default",
+                "entra.cross_tenant_partners",
+                "m365.service_entitlements",
+            }
+        }
+    )
     for index, page in enumerate(snapshot["pages"]):
         collection = page["collection"]
         domain = collection["domain"]
         for row in collection["evidence"]:
             if audit_artifact(snapshot, domain, row):
+                continue
+            if domain == "sharepoint.tenant_settings":
+                yield from sharepoint_findings(row, index, domain, related_domains)
                 continue
             values = row["configured"]
             checks = []
@@ -311,13 +398,6 @@ def snapshot_findings(snapshot):
                     and values.get(field) == expected
                 ):
                     checks.append(rule)
-            if (
-                domain == "sharepoint.tenant_settings"
-                and "isLegacyAuthProtocolsEnabled"
-                not in row.get("truncated_fields", [])
-                and values.get("isLegacyAuthProtocolsEnabled") is True
-            ):
-                checks.append("SPO-LEGACY-AUTH-CONFIGURED@1")
             if domain in {"entra.applications", "entra.service_principals"}:
                 for field in ("passwordCredentials", "keyCredentials"):
                     for credential in values.get(field) or []:
@@ -337,11 +417,7 @@ def snapshot_findings(snapshot):
                 yield {
                     "control_id": control,
                     "confidence": "observed_property",
-                    "applicability": (
-                        "tenant_configured_policy"
-                        if domain == "sharepoint.tenant_settings"
-                        else "observed_object_only"
-                    ),
+                    "applicability": "observed_object_only",
                     "coverage_limitations": [
                         "Retained evidence only. Effective enforcement and tenant-wide coverage require corroboration."
                     ],
@@ -462,12 +538,25 @@ def aggregate_snapshot(snapshot):
     counts = {}
     cves = set()
     devices = set()
+    entitlement_plans = set()
+    entitlement_pages = []
+    sharepoint_pages = []
     for page in snapshot["pages"]:
         collection = page["collection"]
         domain = collection["domain"]
         summary = counts.setdefault(domain, {"pages": 0, "observed_records": 0})
         summary["pages"] += 1
         summary["observed_records"] += len(collection["evidence"])
+        if domain == "m365.service_entitlements":
+            entitlement_pages.append(collection)
+            for row in collection["evidence"]:
+                for plan in row["configured"].get("servicePlans") or []:
+                    if isinstance(plan, dict) and isinstance(
+                        plan.get("servicePlanId"), str
+                    ):
+                        entitlement_plans.add(plan["servicePlanId"])
+        if domain == "sharepoint.tenant_settings":
+            sharepoint_pages.append(collection)
         if domain == "defender.device_vulnerabilities":
             for row in collection["evidence"]:
                 values = row["configured"]
@@ -475,7 +564,7 @@ def aggregate_snapshot(snapshot):
                     cves.add(values["cveId"])
                 if isinstance(values.get("machineId"), str):
                     devices.add(values["machineId"])
-    return {
+    result = {
         "freshness": "historical",
         "domains": counts,
         "observed_distinct_cves": len(cves),
@@ -483,3 +572,45 @@ def aggregate_snapshot(snapshot):
         "limitations": snapshot["failures"][:20],
         "limitation_count": len(snapshot["failures"]),
     }
+    if entitlement_pages or sharepoint_pages:
+
+        def api_access(pages):
+            if any(
+                page.get("api_access") == "observed" or page.get("pages_read", 0) > 0
+                for page in pages
+            ):
+                return "observed"
+            if any(page.get("api_access") == "unavailable" for page in pages):
+                return "unavailable"
+            return "unknown" if pages else "not_observed"
+
+        licensing_reads = any(
+            page.get("pages_read", 0) > 0 for page in entitlement_pages
+        )
+        licensing_access = api_access(entitlement_pages)
+        result["workload_observations"] = {
+            "tenant_subscriptions": {
+                "api_access": licensing_access,
+                "observed_service_plan_count": len(entitlement_plans)
+                if licensing_reads
+                else None,
+                "inventory_coverage": (
+                    "complete"
+                    if entitlement_pages
+                    and entitlement_pages[-1].get("inventory_complete")
+                    and entitlement_pages[-1].get("projected_properties_complete")
+                    else "partial"
+                    if licensing_reads
+                    else "unknown"
+                ),
+                "tenant_service_entitlement": "provider_inventory_observed"
+                if licensing_reads
+                else "unknown",
+                "user_license_assignment": "not_assessed",
+            },
+            "sharepoint_onedrive": {
+                "api_access": api_access(sharepoint_pages),
+                "effective_enforcement": "not_assessed",
+            },
+        }
+    return result

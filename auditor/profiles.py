@@ -6,8 +6,20 @@ from pydantic import Field
 
 from auditor.registry import Domain
 
-Workload = Literal["entra", "intune", "defender", "secure_score", "sharepoint_onedrive"]
-WorkloadSelection = Annotated[list[Workload], Field(min_length=1, max_length=5)]
+Workload = Literal[
+    "entra", "intune", "defender", "secure_score", "sharepoint_onedrive", "licensing"
+]
+SELECTABLE_WORKLOADS = (
+    "entra",
+    "intune",
+    "defender",
+    "secure_score",
+    "sharepoint_onedrive",
+    "licensing",
+)
+WorkloadSelection = Annotated[
+    list[Workload], Field(min_length=1, max_length=len(SELECTABLE_WORKLOADS))
+]
 AuditProfile = Literal[
     "entra",
     "intune",
@@ -15,9 +27,11 @@ AuditProfile = Literal[
     "secure_score",
     "comprehensive",
     "sharepoint_onedrive",
+    "licensing",
 ]
 BASELINE_WORKLOADS = ("entra", "intune", "defender", "secure_score")
 WORKLOAD_ENTITLEMENTS = {
+    "licensing": "Reads tenant commercial subscriptions and provider-reported service plans. Requires Graph licensing inventory access, independent of individual feature eligibility.",
     "entra": "Entra provisioning and applicable P1/P2 or Governance features for licensed collectors.",
     "intune": "An active Intune tenant and applicable service entitlement.",
     "defender": "Onboarded Defender services and applicable Defender for Endpoint and Vulnerability Management entitlement.",
@@ -26,6 +40,7 @@ WORKLOAD_ENTITLEMENTS = {
 }
 
 ROOTS = {
+    "licensing": (Domain.SERVICE_ENTITLEMENTS,),
     "sharepoint_onedrive": (Domain.SHAREPOINT_SETTINGS,),
     "entra": (
         Domain.SECURITY_DEFAULTS,

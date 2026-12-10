@@ -48,6 +48,7 @@ from auditor.orchestration import MAX_PAGES as PROFILE_MAX_PAGES
 from auditor.orchestration import AuditOrchestrator
 from auditor.planning import permission_manifest
 from auditor.profiles import (
+    SELECTABLE_WORKLOADS,
     AuditProfile,
     WorkloadSelection,
     availability_notes,
@@ -399,18 +400,7 @@ def create_app(
             "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "history_enabled": history is not None,
             "profile_orchestration_enabled": orchestrator is not None,
-            "selectable_audit_workloads": [
-                note["workload"]
-                for note in availability_notes(
-                    workloads=[
-                        "entra",
-                        "intune",
-                        "defender",
-                        "secure_score",
-                        "sharepoint_onedrive",
-                    ]
-                )
-            ]
+            "selectable_audit_workloads": list(SELECTABLE_WORKLOADS)
             if orchestrator is not None
             else [],
             "audit_lifecycle": {

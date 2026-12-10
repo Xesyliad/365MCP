@@ -119,3 +119,10 @@ idle sign-out, site creation, OneDrive sync restrictions and deleted personal
 site retention. It exposes neither site overrides nor effective enforcement.
 The collector uses one Graph GET and the existing evidence model. See the
 [Phase 3 workload matrix](workload-design.md).
+
+The explicit `licensing` workload captures tenant subscription identifiers and
+reported service plan provisioning states. It does not read user assignments,
+seat consumption, or individual service configurations. The aggregate reports
+tenant subscription evidence separately from observed API access. SharePoint
+findings identify tenant-configured properties, unknown values, and available
+related workload evidence without inferring effective exposure.

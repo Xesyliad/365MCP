@@ -249,3 +249,12 @@ scope. Plans list entitlement and service availability requirements. Successful
 readiness verifies the approved configuration endpoint, while tenant and user
 license status remains unverified. The [workload matrix](workload-design.md)
 documents this pilot and acceptance criteria for later providers.
+
+For the combined Phase 3 pilot, use
+`workloads=["sharepoint_onedrive","licensing"]` consistently for planning,
+session start and orchestration start. The manifest contains only
+`SharePointTenantSettings.Read.All` and `LicenseAssignment.Read.All`.
+`audit_history aggregate` separates observed API access, subscription
+inventory and effective enforcement. `audit_history findings` evaluates
+retained SharePoint configuration with versioned rules and reports missing,
+truncated or unsupported property values as unknown.

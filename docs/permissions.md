@@ -112,3 +112,9 @@ The named `comprehensive` profile keeps its accepted 21-role manifest.
 Explicit workload selection expands dependencies and deduplicates application
 roles. Planning exposes entitlement notes and requests no license-discovery
 role. No site, drive, file or mailbox permissions are included.
+
+The opt-in `licensing` profile uses Microsoft Graph
+`GET /v1.0/subscribedSkus` with `LicenseAssignment.Read.All`. An independently
+required `Directory.Read.All` role can also satisfy the documented API
+requirement when workloads are combined. The comprehensive baseline does not
+include tenant subscription collection. [Microsoft Graph subscribed SKUs](https://learn.microsoft.com/en-us/graph/api/subscribedsku-list?view=graph-rest-1.0)

@@ -22,6 +22,7 @@ class Provider(StrEnum):
 
 
 class Domain(StrEnum):
+    SERVICE_ENTITLEMENTS = "m365.service_entitlements"
     SHAREPOINT_SETTINGS = "sharepoint.tenant_settings"
     CONDITIONAL_ACCESS = "entra.conditional_access"
     NAMED_LOCATIONS = "entra.named_locations"
@@ -197,6 +198,15 @@ def endpoint(path, permission, fields, category, *, vulnerability_management=Fal
 
 
 REGISTRY = {
+    Domain.SERVICE_ENTITLEMENTS: entra(
+        "subscribedSkus",
+        "LicenseAssignment.Read.All",
+        "skuId skuPartNumber capabilityStatus appliesTo servicePlans",
+        select="skuId skuPartNumber capabilityStatus appliesTo servicePlans",
+        workload_name="Microsoft 365 Licensing",
+        evidence_category="subscribed_service_entitlement",
+        limitation="Tenant subscription and service plan states as reported by Graph. User assignment, service access and effective enforcement require separate evidence.",
+    ),
     Domain.SHAREPOINT_SETTINGS: entra(
         "admin/sharepoint/settings",
         "SharePointTenantSettings.Read.All",

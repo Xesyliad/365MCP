@@ -18,10 +18,13 @@ establish tenant licensing, coverage or effective enforcement.
 ## Service discovery and approval
 
 Plans disclose licensing dependencies without calling the tenant. Graph
-`GET /subscribedSkus` with `LicenseAssignment.Read.All` is a candidate for an
-explicitly selected entitlement inventory. Microsoft also lists
-`Directory.Read.All` as a higher-privileged permission. Do not request a
-directory-wide role for discovery alone. A service plan and its provisioning
+`GET /subscribedSkus` is implemented for the explicit `licensing` selection.
+Standalone discovery requests `LicenseAssignment.Read.All`. When an approved
+combined plan already needs `Directory.Read.All` for other collectors, the
+broker uses it for both documented purposes. Discovery alone does not add a
+directory-wide role. The projection retains SKU and service plan identifiers
+and provider-reported states. It omits purchased and assigned seat counts and
+user licensing. A service plan and its provisioning
 status are hints, independently of a readiness response, user licensing,
 tenant feature switches or actual enforcement. Track unsupported, unlicensed
 when positively established, unavailable and readable separately.
@@ -53,3 +56,39 @@ before adding them. Keep content endpoints outside the collector registry.
 
 No preview or candidate adapter enters the named comprehensive profile without
 permission review and separate live acceptance.
+
+## Exchange Online and Defender for Office 365 adapter design
+
+Use one temporary certificate identity for collection and an independently
+authorized, short-lived Exchange-capable administrator session for lifecycle
+writes. The existing delegated Graph broker token cannot manage Exchange
+role groups. Before implementing an Exchange broker path, prove the approved
+workflow can acquire the correct workload audience and verify the same tenant,
+administrator and audit scope. Do not reuse an Exchange or Graph access token
+across audiences. A requirement for separate activation or approval must be
+shown before provisioning.
+
+Start with a preconfigured tenant role group containing only reviewed read
+cmdlets and parameters, with no standing audit member. In an isolated test
+tenant, resolve command entries using `Get-ManagementRole -Cmdlet` and confirm
+the lowest permitted management role and scope for each command. Prove that
+the lifecycle approver can create the Exchange service principal reference and
+add/remove only the temporary principal's membership. Keep role-management
+authority off the collector identity. [Microsoft Exchange cmdlet permissions](https://learn.microsoft.com/powershell/exchange/find-exchange-cmdlet-permissions?view=exchange-ps) · [Exchange role groups](https://learn.microsoft.com/en-us/exchange/permissions-exo/role-groups)
+
+Allowlist the PowerShell module version, commands, parameters and returned
+fields. Use selected property reads for transport rules, remote domains and
+organizational policy. For Defender for Office 365, pair anti-phish, Safe Links,
+and Safe Attachments policy and rule objects by verified server identity.
+Retain precedence, assignments and exclusions without message content. Model
+preset and built-in policies explicitly, and use separate Graph telemetry to
+support any enforcement assessment. [Microsoft Defender preset policies](https://learn.microsoft.com/en-us/defender-office-365/preset-security-policies)
+
+Journal Exchange principal and membership writes before calling the workload.
+During cleanup revoke only the recorded membership and service principal
+reference, verify absence by immutable ID, then complete Entra cleanup and link
+both results to the snapshot receipt. Tests must interrupt each write, reject
+unapproved cmdlets and mismatched IDs, and prove post-cleanup denial.
+Readiness or cleanup failures close the live lease and retain reconciliation
+state. Exchange and Defender for Office 365 configuration adapters remain in
+design.

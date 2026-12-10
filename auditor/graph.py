@@ -60,6 +60,7 @@ class Collection(BaseModel):
     selected_fields: list[str] = Field(default_factory=list)
     required_permissions: list[str] = Field(default_factory=list)
     request_ids: list[UUID] = Field(default_factory=list)
+    api_access: Literal["observed", "unavailable", "unknown"] = "unknown"
     upstream_http_status: int | None = None
     upstream_error_code: str | None = None
     pages_read: int = 0
@@ -594,6 +595,7 @@ class Graph:
                                 else MAX_PAGE_BYTES
                             )
                             page, request_id = await self.page(client, url, max_bytes)
+                        result.api_access = "observed"
                         if request_id:
                             result.request_ids.append(request_id)
                         if not isinstance(page, dict):
@@ -838,6 +840,8 @@ class Graph:
             result.retryable = failure.retryable
             result.retry_after_seconds = failure.retry_after
             result.upstream_http_status = failure.http_status
+            if failure.http_status and result.api_access != "observed":
+                result.api_access = "unavailable"
             result.upstream_error_code = failure.error_code
             if failure.retryable and domain is not Domain.HUNTING_SENSORS:
                 result.continuation = checkpoint(offset)

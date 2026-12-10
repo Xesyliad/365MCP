@@ -19,11 +19,25 @@ provider responses and field projections. Configured controls and Secure Score
 do not establish runtime enforcement. The shared deployment bearer and
 operator-assisted broker reconciliation remain production readiness work.
 
+## Phase 3 SharePoint and OneDrive acceptance
+
+The tenant-settings pilot passed the live collection and cleanup gates on
+`ca7fcb9`. A single Microsoft approval granted only
+`SharePointTenantSettings.Read.All`. Readiness succeeded on attempt 1.
+One target and one evidence page completed with zero failed, truncated or
+outstanding targets. Verified application and service principal absence,
+the authenticated snapshot receipt and post-cleanup denial passed.
+The Graph result did not establish invited-user identity matching, which
+remains unknown. Independent SharePoint admin center corroboration is pending.
+This is tenant-level configuration evidence. It does not record actual
+sharing, site or OneDrive overrides, or runtime enforcement.
+
 ## Phase 3 milestones
 
 1. **SharePoint Online and OneDrive tenant settings.** Ship the Graph-based,
-   app-only collector as a separate workload selection. Run the single-approval
-   live acceptance checklist before considering any baseline expansion.
+   app-only collector and versioned historical findings as a separate workload.
+   Validate the combined opt-in licensing pilot and complete admin center
+   corroboration before considering any baseline expansion.
 2. **Teams configuration.** Validate a bounded inventory and team settings
    profile with no conversations. Review effective assignment and tenant
    policy coverage separately.

@@ -355,19 +355,25 @@ def test_broker_starts_one_explicit_workload_approval_without_writes(tmp_path):
                 await browser.post(root, json={"workloads": ["exchange"]})
             ).status_code == 400
             response = await browser.post(
-                root, json={"workloads": ["sharepoint_onedrive"]}
+                root,
+                json={"workloads": ["sharepoint_onedrive", "licensing", "licensing"]},
             )
             assert response.status_code == 201
             started = response.json()
             assert started["state"] == "awaiting_approval"
             assert started["live_audit_authorized"] is False
-            assert started["approved_domains"] == ["sharepoint.tenant_settings"]
+            assert started["approved_domains"] == [
+                "m365.service_entitlements",
+                "sharepoint.tenant_settings",
+            ]
             assert [p["permission"] for p in started["permission_plan"]] == [
-                "SharePointTenantSettings.Read.All"
+                "LicenseAssignment.Read.All",
+                "SharePointTenantSettings.Read.All",
             ]
             approval = await browser.get(started["authorization_url"])
             assert approval.status_code == 200
             assert "SharePointTenantSettings.Read.All" in approval.text
+            assert "LicenseAssignment.Read.All" in approval.text
             assert journal.get(TENANT, UUID(started["session_id"])) is None
             closed = await browser.delete(f"{root}/{started['session_id']}")
             assert closed.json()["state"] == "cancelled"

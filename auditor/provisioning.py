@@ -28,6 +28,7 @@ def plan(domains):
         "RoleEligibilitySchedule.Read.Directory": "RoleManagement.Read.Directory",
         "RoleManagementPolicy.Read.Directory": "RoleManagement.Read.Directory",
         "GroupMember.ReadBasic.All": "Group.Read.All",
+        "LicenseAssignment.Read.All": "Directory.Read.All",
     }
     for domain in sorted(selected):
         entry = REGISTRY[Domain(domain)]
