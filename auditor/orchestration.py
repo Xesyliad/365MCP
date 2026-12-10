@@ -4,20 +4,22 @@ import asyncio
 import json
 import re
 import time
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import httpx
 
 from auditor.graph import Collection, Cursor
 from auditor.profiles import DEPENDENCIES, profile_domains, roots
-from auditor.registry import Domain
+from auditor.references import Kind, static_references
+from auditor.registry import REGISTRY, Domain, Provider
 
-MAX_TARGETS = 768
-MAX_PAGES = 1024
+MAX_TARGETS = 1800
+MAX_PAGES = 1800
 MAX_PAGES_PER_TARGET = 80
-MAX_CVE_DETAILS = 120
-MAX_DEFINITIONS = 240
-MAX_SCORE_DETAILS = 30
+MAX_CVE_DETAILS = 300
+MAX_DEFINITIONS = 400
+MAX_EXPOSURE_PAGES = 200
 EVIDENCE_BYTES = 16 * 1024 * 1024
 AUDIT_SECONDS = 1200
 TERMINAL = {"complete", "complete_with_limitations"}
@@ -46,23 +48,74 @@ def settings_definition_ids(setting):
             yield from settings_definition_ids(child)
 
 
+def rank_exposure(record, result):
+    ranks = record.setdefault("exposure_ranks", {})
+    priorities = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+    for row in result.evidence:
+        values = row.configured
+        cve, device = values.get("cveId"), values.get("machineId")
+        if not isinstance(cve, str) or not re.fullmatch(
+            r"CVE-[0-9]{4}-[0-9]{4,19}", cve
+        ):
+            continue
+        rank = ranks.setdefault(cve, {"severity": 0, "devices": []})
+        rank["severity"] = max(
+            rank["severity"], priorities.get(str(values.get("severity", "")).lower(), 0)
+        )
+        if isinstance(device, str) and device not in rank["devices"]:
+            rank["devices"].append(device)
+
+
+def enqueue_cves(record, cached_exploitability):
+    ranks = record.pop("exposure_ranks", {})
+    active_devices = set(record.get("active_defender_devices", []))
+    ordered = sorted(
+        ranks,
+        key=lambda cve: (
+            -cached_exploitability.get(cve, 0),
+            -ranks[cve]["severity"],
+            -sum(device in active_devices for device in ranks[cve]["devices"]),
+            -len(ranks[cve]["devices"]),
+            cve,
+        ),
+    )
+    count = min(MAX_CVE_DETAILS, MAX_TARGETS - len(record["targets"]))
+    record["coverage"]["known_cve_candidates"] = len(ordered)
+    record["coverage"]["skipped_cve_candidates"] = max(0, len(ordered) - count)
+    if len(ordered) > count:
+        record["limitations"].append("discovery_limit:defender.vulnerability_detail")
+    record["targets"].extend(
+        target(Domain.VULNERABILITY_DETAIL, object_id=cve) for cve in ordered[:count]
+    )
+
+
 def expand(record, result):
+    if result.domain is Domain.ENDPOINT_MACHINES:
+        record.setdefault("active_defender_devices", []).extend(
+            row.object_id
+            for row in result.evidence
+            if str(row.configured.get("healthStatus")).lower() == "active"
+        )
+    if result.domain is Domain.DEVICE_VULNERABILITIES:
+        rank_exposure(record, result)
+        return
     seen = {
         (item["domain"], item["object_id"], item["parent_id"])
         for item in record["targets"]
     }
-    counts = {
-        name: sum(item["domain"] == name for item in record["targets"])
-        for name in (
-            Domain.VULNERABILITY_DETAIL,
-            Domain.CATALOG_DEFINITION,
-            Domain.SECURE_SCORE_DETAIL,
-        )
-    }
     caps = {
-        Domain.VULNERABILITY_DETAIL: MAX_CVE_DETAILS,
         Domain.CATALOG_DEFINITION: MAX_DEFINITIONS,
-        Domain.SECURE_SCORE_DETAIL: MAX_SCORE_DETAILS,
+        Domain.LEGACY_MFA: 200,
+        Domain.APP_ROLE_GRANTS: 200,
+    }
+    counts = {}
+    for domain, _, _ in seen:
+        counts[domain] = counts.get(domain, 0) + 1
+    reference_kinds = {
+        Domain.USERS: Kind.USER,
+        Domain.GROUPS: Kind.GROUP,
+        Domain.RESOURCE_BY_APP: Kind.APPLICATION,
+        Domain.RESOURCE_PRINCIPAL: Kind.PRINCIPAL,
     }
     for row in result.evidence:
         for domain, field, parent in DEPENDENCIES.get(result.domain, ()):
@@ -70,6 +123,18 @@ def expand(record, result):
                 identifiers = settings_definition_ids(
                     row.configured.get("settingInstance")
                 )
+            elif result.domain is Domain.CONDITIONAL_ACCESS:
+                identifiers = [
+                    reference["object_id"]
+                    for reference in static_references(row.configured)
+                    if reference["kind"] == reference_kinds[domain]
+                ]
+            elif (
+                result.domain is Domain.GROUPS
+                and domain != Domain.GROUP_MEMBERS
+                and row.configured.get("isAssignableToRole") is not True
+            ):
+                continue
             else:
                 identifiers = [row.configured.get(field) if field else row.object_id]
             for value in identifiers:
@@ -88,7 +153,7 @@ def expand(record, result):
                 if key in seen:
                     continue
                 if len(record["targets"]) >= MAX_TARGETS or (
-                    domain in caps and counts[domain] >= caps[domain]
+                    counts.get(domain, 0) >= caps.get(domain, 160)
                 ):
                     marker = f"discovery_limit:{domain}"
                     if marker not in record["limitations"]:
@@ -96,8 +161,7 @@ def expand(record, result):
                     continue
                 record["targets"].append(item)
                 seen.add(key)
-                if domain in caps:
-                    counts[domain] += 1
+                counts[domain] = counts.get(domain, 0) + 1
 
 
 def dump_cursor(cursor):
@@ -111,9 +175,7 @@ def dump_cursor(cursor):
 
 
 def projection(domain):
-    # Nested control scores come from targeted detail calls. Keep long remediation text out of bulk profiles.
-    if domain is Domain.SECURE_SCORES:
-        return ("createdDateTime", "currentScore", "maxScore", "enabledServices")
+    # Keep long remediation text out of bulk profiles.
     if domain is Domain.SECURE_SCORE_PROFILES:
         return (
             "title",
@@ -160,6 +222,41 @@ class AuditOrchestrator:
         self.stop_requested = set()
         self.start_lock = asyncio.Lock()
         self.active = asyncio.Semaphore(1)
+        self.metadata_cache = OrderedDict()
+
+    async def collect(self, lease, domain, item, cursor, deadline):
+        ttl = {Domain.CATALOG_DEFINITION: 3600, Domain.VULNERABILITY_DETAIL: 900}.get(
+            domain
+        )
+        key = (lease.tenant, domain, item["object_id"])
+        if ttl and cursor is None and key in self.metadata_cache:
+            expires, cached = self.metadata_cache[key]
+            if expires > time.monotonic() and hasattr(lease, "check"):
+                await lease.check(lease.tenant, [domain])
+                self.metadata_cache.move_to_end(key)
+                return cached.model_copy(update={"metadata_cache_hit": True})
+            self.metadata_cache.pop(key)
+        result = await lease.collect(
+            lease.tenant,
+            domain,
+            50,
+            item["object_id"],
+            parent_id=item["parent_id"],
+            selected_fields=projection(domain),
+            continuation=cursor,
+            deadline_seconds=deadline,
+        )
+        if (
+            ttl
+            and result.status == "complete"
+            and result.evidence
+            and not result.continuation
+        ):
+            self.metadata_cache[key] = (time.monotonic() + ttl, result)
+            self.metadata_cache.move_to_end(key)
+            if len(self.metadata_cache) > 512:
+                self.metadata_cache.popitem(last=False)
+        return result
 
     async def save(self, tenant, session, record):
         await asyncio.to_thread(self.history.save_checkpoint, tenant, session, record)
@@ -192,7 +289,10 @@ class AuditOrchestrator:
         if self.active.locked() or self.tasks:
             raise ValueError("A profile audit is already running")
         record = {
-            "version": 1,
+            "version": 2,
+            "queue": list(range(len(roots(profile)))),
+            "work": {},
+            "coverage": {},
             "profile": profile,
             "state": "running",
             "targets": [target(d) for d in roots(profile)],
@@ -247,15 +347,35 @@ class AuditOrchestrator:
             "profile": record["profile"],
             "state": record["state"],
             "targets_completed": record["index"],
+            "coverage": self.coverage(record),
             "targets_discovered": len(record["targets"]),
             "evidence_pages": record.get("sealed_pages", len(record["pages"])),
             "failures_count": len(record["failures"]),
             "limitations": record["limitations"],
-            "retry_after_seconds": max(0, round(record["retry_at"] - time.time())),
+            "retry_after_seconds": max(
+                0,
+                round(
+                    min(
+                        (item["retry_at"] for item in record.get("work", {}).values()),
+                        default=0,
+                    )
+                    - time.time()
+                ),
+            ),
             "snapshot_id": str(session) if record["sealed"] else None,
             "cleanup": record["cleanup"],
             "resumable": session not in self.tasks
             and not record.get("cleanup_requested"),
+        }
+
+    @staticmethod
+    def coverage(record):
+        return {
+            **record.get("coverage", {}),
+            "discovered_targets": len(record["targets"]),
+            "finished_targets": record["index"],
+            "outstanding_targets": len(record["targets"]) - record["index"],
+            "limited_targets": len(record["failures"]),
         }
 
     async def seal(self, lease, record):
@@ -265,6 +385,7 @@ class AuditOrchestrator:
             state=record["state"],
             access_mode="interactive_session",
             cleanup=record["cleanup"],
+            coverage=self.coverage(record),
             profile=record["profile"],
             targets=record["targets"],
             failures=record["failures"]
@@ -285,9 +406,21 @@ class AuditOrchestrator:
     async def cleanup(self, lease, record):
         tenant, session = lease.tenant, lease.session
         try:
-            status = await lease.request("DELETE")
+            try:
+                status = await lease.request("DELETE")
+            except ValueError:
+                status = await lease.request()
+                if status.get("live_audit_authorized") is not False or not status.get(
+                    "cleanup"
+                ):
+                    raise ValueError("Cleanup not confirmed") from None
             record["cleanup"] = status.get("cleanup")
             record["cleanup_requested"] = True
+            if status.get("live_audit_authorized") is False and record["cleanup"]:
+                snapshot = await asyncio.to_thread(self.history.load, tenant, session)
+                await asyncio.to_thread(
+                    self.history.cleanup_receipt, tenant, session, snapshot, status
+                )
         except ValueError:
             record["limitations"].append("cleanup_status_unavailable")
         await self.save(tenant, session, record)
@@ -296,11 +429,26 @@ class AuditOrchestrator:
         tenant, session = lease.tenant, lease.session
         try:
             async with self.active:
+                if record["version"] == 1:
+                    record.update(
+                        version=2,
+                        queue=list(range(record["index"], len(record["targets"]))),
+                        work={
+                            str(record["index"]): {
+                                key: record[key]
+                                for key in (
+                                    "cursor",
+                                    "target_pages",
+                                    "retry_count",
+                                    "retry_at",
+                                )
+                            }
+                        },
+                        coverage={},
+                    )
                 await self.save(tenant, session, record)
-                while (
-                    record["index"] < len(record["targets"])
-                    and record["state"] not in TERMINAL
-                ):
+                provider_ready = {}
+                while record["queue"] and record["state"] not in TERMINAL:
                     if session in self.stop_requested:
                         record["limitations"].append("audit_cancelled")
                         break
@@ -313,50 +461,68 @@ class AuditOrchestrator:
                     ):
                         record["limitations"].append("audit_evidence_budget_exhausted")
                         break
-                    if record["retry_at"] > time.time():
+
+                    def ready_at(target_index):
+                        state = record["work"].get(str(target_index), {})
+                        provider = REGISTRY[
+                            Domain(record["targets"][target_index]["domain"])
+                        ].provider
+                        return max(
+                            state.get("retry_at", 0), provider_ready.get(provider, 0)
+                        )
+
+                    now = time.time()
+                    target_index = next(
+                        (value for value in record["queue"] if ready_at(value) <= now),
+                        None,
+                    )
+                    if target_index is None:
                         await asyncio.sleep(
-                            min(
-                                1,
-                                min(record["retry_at"], record["deadline"])
-                                - time.time(),
-                            )
+                            min(1, max(0, min(map(ready_at, record["queue"])) - now))
                         )
                         continue
-                    item = record["targets"][record["index"]]
+                    record["queue"].remove(target_index)
+                    work_key = str(target_index)
+                    work = record["work"].setdefault(
+                        work_key,
+                        {
+                            "cursor": None,
+                            "target_pages": 0,
+                            "retry_count": 0,
+                            "retry_at": 0,
+                        },
+                    )
+                    item = record["targets"][target_index]
                     domain = Domain(item["domain"])
+                    provider = REGISTRY[domain].provider
+                    target_count = len(record["targets"])
                     cursor = (
-                        load_cursor(tenant, item, record["cursor"])
-                        if record["cursor"]
+                        load_cursor(tenant, item, work["cursor"])
+                        if work["cursor"]
                         else None
                     )
                     try:
-                        result = await lease.collect(
-                            tenant,
+                        result = await self.collect(
+                            lease,
                             domain,
-                            50,
-                            item["object_id"],
-                            parent_id=item["parent_id"],
-                            selected_fields=projection(domain),
-                            continuation=cursor,
-                            deadline_seconds=min(
-                                30, max(1, record["deadline"] - time.time())
-                            ),
+                            item,
+                            cursor,
+                            min(30, max(1, record["deadline"] - time.time())),
                         )
                     except ValueError:
+                        record["queue"].insert(0, target_index)
                         record["limitations"].append(
                             "live_session_or_collection_scope_unavailable"
                         )
                         break
                     if result.continuation:
                         checkpoint = lease.cursors.get(result.continuation)
-                        record["cursor"] = (
-                            dump_cursor(checkpoint) if checkpoint else None
-                        )
+                        work["cursor"] = dump_cursor(checkpoint) if checkpoint else None
                     else:
-                        record["cursor"] = None
+                        work["cursor"] = None
                     if result.evidence or not result.retryable:
                         page = {
-                            "target_index": record["index"],
+                            "target_index": target_index,
                             "collection": result.model_dump(
                                 mode="json", exclude={"continuation"}
                             ),
@@ -366,28 +532,54 @@ class AuditOrchestrator:
                             record["limitations"].append(
                                 "audit_evidence_budget_exhausted"
                             )
+                            record["queue"].insert(0, target_index)
                             break
                         record["pages"].append(page)
                         record["evidence_bytes"] += size
-                        record["target_pages"] += 1
+                        work["target_pages"] += 1
+                        totals = (
+                            record["coverage"]
+                            .setdefault("records_by_domain", {})
+                            .setdefault(
+                                domain,
+                                {"collected": 0, "truncated": 0, "failed_responses": 0},
+                            )
+                        )
+                        totals["collected"] += len(result.evidence)
+                        totals["truncated"] += sum(
+                            bool(row.truncated_fields) for row in result.evidence
+                        )
+                        totals["failed_responses"] += int(
+                            result.status == "unavailable"
+                        )
                         expand(record, result)
+                        record["queue"].extend(
+                            range(target_count, len(record["targets"]))
+                        )
+                    provider_ready[provider] = time.time() + (
+                        0.5 if provider is Provider.ENDPOINT else 0.25
+                    )
+                    page_limit = (
+                        MAX_EXPOSURE_PAGES
+                        if domain is Domain.DEVICE_VULNERABILITIES
+                        else MAX_PAGES_PER_TARGET
+                    )
                     if result.retryable:
-                        record["retry_count"] += 1
-                        if record["retry_count"] <= 4 and record["cursor"]:
+                        work["retry_count"] += 1
+                        if work["retry_count"] <= 4 and work["cursor"]:
                             delay = max(
-                                2 ** record["retry_count"],
+                                2 ** work["retry_count"],
                                 result.retry_after_seconds or 0,
                             )
-                            record["retry_at"] = time.time() + delay
+                            work["retry_at"] = time.time() + delay
+                            provider_ready[provider] = work["retry_at"]
+                            record["queue"].append(target_index)
                             await self.save(tenant, session, record)
                             continue
-                    elif (
-                        record["cursor"]
-                        and record["target_pages"] < MAX_PAGES_PER_TARGET
-                    ):
-                        record["retry_count"] = 0
+                    elif work["cursor"] and work["target_pages"] < page_limit:
+                        work["retry_count"] = 0
+                        record["queue"].append(target_index)
                         await self.save(tenant, session, record)
-                        await asyncio.sleep(0.25)
                         continue
                     if result.status != "complete" or result.continuation:
                         record["failures"].append(
@@ -395,7 +587,7 @@ class AuditOrchestrator:
                                 **item,
                                 "limitation": (
                                     "target_page_budget_exhausted"
-                                    if record["target_pages"] >= MAX_PAGES_PER_TARGET
+                                    if work["target_pages"] >= page_limit
                                     else result.limitation
                                 ),
                                 "request_ids": [
@@ -403,15 +595,39 @@ class AuditOrchestrator:
                                 ],
                             }
                         )
-                    record.update(
-                        index=record["index"] + 1,
-                        cursor=None,
-                        target_pages=0,
-                        retry_count=0,
-                        retry_at=0,
-                    )
+                    if (
+                        domain is Domain.DEVICE_VULNERABILITIES
+                        and "exposure_ranks" in record
+                    ):
+                        before = len(record["targets"])
+                        cached_exploitability = {}
+                        for (cached_tenant, cached_domain, cve), (
+                            expires,
+                            result,
+                        ) in self.metadata_cache.items():
+                            if (
+                                cached_tenant == tenant
+                                and cached_domain is Domain.VULNERABILITY_DETAIL
+                                and expires > time.monotonic()
+                            ):
+                                values = result.evidence[0].configured
+                                cached_exploitability[cve] = (
+                                    2
+                                    if values.get("exploitVerified") is True
+                                    else int(values.get("publicExploit") is True)
+                                )
+                        enqueue_cves(record, cached_exploitability)
+                        record["queue"].extend(range(before, len(record["targets"])))
+                    record["work"].pop(work_key)
+                    record["index"] += 1
                     await self.save(tenant, session, record)
-                    await asyncio.sleep(0.25)
+                if "exposure_ranks" in record:
+                    record["coverage"]["known_cve_candidates"] = len(
+                        record["exposure_ranks"]
+                    )
+                    record["coverage"]["outstanding_cve_candidates"] = len(
+                        record.pop("exposure_ranks")
+                    )
                 if record["state"] not in TERMINAL:
                     record["state"] = (
                         "complete_with_limitations"

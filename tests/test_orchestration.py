@@ -23,7 +23,7 @@ def test_comprehensive_manifest_deduplicates_and_excludes_global_vulnerability_d
         Domain.CATALOG_DEFINITION,
         Domain.DEVICE_VULNERABILITIES,
         Domain.VULNERABILITY_DETAIL,
-        Domain.SECURE_SCORE_DETAIL,
+        Domain.SECURE_SCORES,
     } <= set(domains)
     assert Domain.VULNERABILITIES not in domains
 
@@ -152,7 +152,12 @@ def test_audit_resume_restores_scoped_cursor_and_expands_intune_definitions(tmp_
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         pause.set()
-        assert history.load(TENANT, lease.session, checkpoint=True)["cursor"]
+        assert any(
+            item["cursor"]
+            for item in history.load(TENANT, lease.session, checkpoint=True)[
+                "work"
+            ].values()
+        )
         second = AuditOrchestrator(history)
         fresh_lease = Lease(lambda: "graph", httpx.MockTransport(handler))
         await second.status(fresh_lease, resume=True)
@@ -171,3 +176,47 @@ def test_audit_resume_restores_scoped_cursor_and_expands_intune_definitions(tmp_
         assert any(path.endswith("/definition-one") for path in requests)
 
     asyncio.run(run())
+
+
+def test_ranked_exposure_keeps_late_critical_and_known_exploit(monkeypatch):
+    from auditor.orchestration import enqueue_cves
+
+    monkeypatch.setattr("auditor.orchestration.MAX_CVE_DETAILS", 2)
+    record = {
+        "targets": [],
+        "coverage": {},
+        "limitations": [],
+        "active_defender_devices": ["active"],
+        "exposure_ranks": {
+            "CVE-2024-1000": {"severity": 3, "devices": ["inactive"]},
+            "CVE-2024-2000": {"severity": 4, "devices": ["active"]},
+            "CVE-2024-3000": {"severity": 1, "devices": ["active"]},
+        },
+    }
+    enqueue_cves(record, {"CVE-2024-3000": 2})
+    assert [item["object_id"] for item in record["targets"]] == [
+        "CVE-2024-3000",
+        "CVE-2024-2000",
+    ]
+    assert record["coverage"]["skipped_cve_candidates"] == 1
+
+
+def test_cleanup_receipt_binds_hash_and_preserves_original(tmp_path):
+    session = UUID(int=300)
+    retained = History(tmp_path, b"x" * 32, 30)
+    retained.write(TENANT, session, {"cleanup": {"state": "ready"}})
+    original = retained.load(TENANT, session)
+    final = {
+        "cleanup": {"state": "cleaned", "app_object_id": str(POLICY)},
+        "live_audit_authorized": False,
+    }
+    receipt = retained.cleanup_receipt(TENANT, session, original, final)
+    assert receipt["snapshot_sha256"] == original["sha256"]
+    assert not receipt["reconciliation_required"]
+    assert retained.load(TENANT, session) == original
+    with pytest.raises(ValueError, match="integrity"):
+        retained.cleanup_receipt(TENANT, session, original | {"sha256": "wrong"})
+    path = retained.path(TENANT, session).with_suffix(".receipt")
+    path.write_bytes(path.read_bytes()[:-1] + b"!")
+    with pytest.raises(ValueError, match="integrity"):
+        retained.cleanup_receipt(TENANT, session, original)

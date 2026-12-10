@@ -86,3 +86,16 @@ collection starts with tenant device/software vulnerability relationships and
 requests metadata only for distinct observed CVEs. Recommendation evidence
 includes the provider's recommendation name. Profile and snapshot limits are
 documented in [MCP workflows](mcp.md#comprehensive-session-audit).
+
+### Production profile coverage
+
+The expanded Entra profile includes named locations, authentication strengths,
+method configuration and registration signals, cross-tenant settings,
+administrative consent, effective application and delegated grants, ownership,
+federated credentials, and PIM assignments and policies. Explicit Conditional
+Access references drive scoped lookups. Privileged-group lookups start from
+resolved Conditional Access group references, so this does not establish a
+tenant-wide privileged-group inventory. Registration-driven legacy MFA collection
+is bounded and uses the beta endpoint. Retained evidence distinguishes
+configured policy, declared application access and provider-observed grants.
+Missing or truncated evidence does not establish absence.

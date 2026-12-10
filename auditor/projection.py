@@ -197,7 +197,9 @@ def configured(domain, item, fields, *, redacted=None):
         fields,
         truncated,
         redacted,
-        control_limit=500 if domain is Domain.SECURE_SCORE_DETAIL else MAX_VALUES,
+        control_limit=500
+        if domain in (Domain.SECURE_SCORE_DETAIL, Domain.SECURE_SCORES)
+        else MAX_VALUES,
     )
     if domain is Domain.CONDITIONAL_ACCESS:
         grants = result.get("grantControls")

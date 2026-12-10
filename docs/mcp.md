@@ -153,3 +153,36 @@ Each audit is bounded by the live lease and a 20-minute collection window,
 projected evidence. Dependent expansion retains up to 120 CVE metadata targets,
 240 Intune setting definitions, and 30 Secure Score details. Profile audits run
 one at a time per auditor deployment. Checkpoints and sealed evidence are encrypted.
+
+## Production hardening
+
+Profile collection interleaves target pages and applies separate pacing and
+retry windows to Graph and Defender. Each audit has one collection worker and
+keeps its encrypted queue and cursors across auditor restarts. Startup attempts
+recovery automatically. A broker restart discards live credentials and can
+require administrator reconciliation. The auditor can still seal retained
+partial evidence.
+
+An audit can process up to 1,800 targets and retain up to 1,800 pages within the
+16 MiB, lease and time budgets. Most targets have an 80-page limit. Defender
+device vulnerability relationships can use up to 200 pages and the provider
+collector's 10,000-record tracking bound. Up to 300 observed CVEs receive details
+ranked by known exploitability, severity, active device exposure and total
+observed exposure. A cold cache has no prior exploitability data. Up to 400
+Intune setting definitions are expanded. Other dependent collectors have
+domain-specific caps. Secure Score reads projected controls with history rows
+to avoid separate detail requests. Review coverage and limitations with each
+snapshot.
+
+`audit_history` supports a domain and literal search filter for bulk retrieval
+and aggregation. Results remain observations within retained evidence. The
+`findings` action returns up to 100 versioned observations per call with source
+page, object and request references. Use `finding_offset` to retrieve subsequent
+batches. Secure Score provides provider observations rather than certification.
+
+`audit_history metadata` exposes a separate authenticated `cleanup_receipt`
+linked to the evidence SHA-256. Older snapshots can acquire a receipt from a
+retained broker journal. Verification fields missing from older journal records
+remain unknown. The original sealed cleanup observation and hash stay intact.
+Review the final receipt and confirm removal of the named application and its
+enterprise application and grants.

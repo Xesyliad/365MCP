@@ -75,6 +75,7 @@ class Collection(BaseModel):
     evidence_state: str = "unknown"
     licensing_and_access_notes: list[str] = Field(default_factory=list)
     unresolved_references: list[dict[str, JsonValue]] = Field(default_factory=list)
+    metadata_cache_hit: bool = False
     evidence: list[Evidence] = Field(default_factory=list)
 
 
@@ -657,7 +658,11 @@ class Graph:
                             remaining = (
                                 60_000
                                 if domain
-                                in (Domain.CATALOG_SETTING, Domain.SECURE_SCORE_DETAIL)
+                                in (
+                                    Domain.CATALOG_SETTING,
+                                    Domain.SECURE_SCORE_DETAIL,
+                                    Domain.SECURE_SCORES,
+                                )
                                 else MAX_FIELDS_BYTES
                             )
                             for field in sorted(
@@ -666,7 +671,23 @@ class Graph:
                                 size = len(json.dumps({field: settings[field]})) + 2
                                 if size > remaining:
                                     truncated.add(field)
-                                    del settings[field]
+                                    value = settings.pop(field)
+                                    if isinstance(value, list):
+                                        kept = []
+                                        available = (
+                                            remaining - len(json.dumps({field: []})) - 2
+                                        )
+                                        for element in value:
+                                            cost = len(json.dumps(element)) + 2
+                                            if cost > available:
+                                                break
+                                            available -= cost
+                                            kept.append(element)
+                                        if kept:
+                                            settings[field] = kept
+                                            remaining -= (
+                                                len(json.dumps({field: kept})) + 2
+                                            )
                                 else:
                                     remaining -= size
                             evidence = Evidence(

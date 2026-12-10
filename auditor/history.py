@@ -37,6 +37,8 @@ class History:
         for path in directory.glob("*.checkpoint" if checkpoint else "*.snapshot"):
             if datetime.fromtimestamp(path.stat().st_mtime, UTC) < cutoff:
                 path.unlink()
+                if not checkpoint:
+                    path.with_suffix(".receipt").unlink(missing_ok=True)
             else:
                 paths.append(path)
         return paths
@@ -60,6 +62,7 @@ class History:
                 for target in job.targets
             ],
             "profile": job.profile,
+            "coverage": getattr(job, "coverage", None),
             "failures": job.failures,
             "pages": [
                 {
@@ -73,6 +76,49 @@ class History:
             ],
         }
         self.write(tenant, identifier, record)
+
+    def cleanup_receipt(self, tenant, identifier, snapshot, state=None):
+        """Authenticate a separate receipt linked to the immutable evidence hash."""
+        path = self.path(tenant, identifier).with_suffix(".receipt")
+        aad = tenant.bytes + identifier.bytes + b"cleanup-receipt"
+        with self.lock:
+            receipt = None
+            if path.exists():
+                try:
+                    with path.open("rb") as stream:
+                        data = stream.read(65_537)
+                    if len(data) > 65_536:
+                        raise ValueError
+                    receipt = json.loads(self.cipher.decrypt(data[:12], data[12:], aad))
+                    if receipt["snapshot_sha256"] != snapshot["sha256"]:
+                        raise ValueError
+                except (InvalidTag, OSError, ValueError, KeyError):
+                    raise ValueError(
+                        "Cleanup receipt integrity verification failed"
+                    ) from None
+            cleanup = state.get("cleanup") if state else None
+            if (receipt and receipt["cleanup"]["state"] == "cleaned") or not cleanup:
+                return receipt
+            if state.get("live_audit_authorized") is not False or cleanup[
+                "state"
+            ] not in {"cleaned", "cleanup_pending"}:
+                return receipt
+            if not self.path(tenant, identifier).exists():
+                raise ValueError("Snapshot unavailable or expired")
+            receipt = {
+                "schema_version": "1.0",
+                "snapshot_sha256": snapshot["sha256"],
+                "recorded_at": datetime.now(UTC).isoformat(),
+                "live_audit_authorized": False,
+                "reconciliation_required": cleanup["state"] != "cleaned",
+                "cleanup": cleanup,
+            }
+            nonce = os.urandom(12)
+            data = nonce + self.cipher.encrypt(nonce, json.dumps(receipt).encode(), aad)
+            if len(data) > 65_536:
+                raise ValueError("Cleanup receipt size limit reached")
+            self.atomic_write(path, data)
+            return receipt
 
     def save_checkpoint(self, tenant, identifier, record):
         self.write(tenant, identifier, record, checkpoint=True)
@@ -104,23 +150,29 @@ class History:
             ):
                 raise ValueError("Tenant snapshot quota reached")
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            temporary = path.parent / f".{uuid4()}.tmp"
+            self.atomic_write(path, encrypted)
+
+    @staticmethod
+    def atomic_write(path, encrypted):
+        temporary = path.parent / f".{uuid4()}.tmp"
+        try:
+            descriptor = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(encrypted)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            descriptor = os.open(path.parent, os.O_DIRECTORY)
             try:
-                descriptor = os.open(
-                    temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
-                )
-                with os.fdopen(descriptor, "wb") as stream:
-                    stream.write(encrypted)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-                descriptor = os.open(path.parent, os.O_DIRECTORY)
-                try:
-                    os.fsync(descriptor)
-                finally:
-                    os.close(descriptor)
+                os.fsync(descriptor)
             finally:
-                temporary.unlink(missing_ok=True)
+                os.close(descriptor)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def checkpoints(self, tenant: UUID):
+        with self.lock:
+            return sorted(path.stem for path in self.records(tenant, checkpoint=True))
 
     def list(self, tenant: UUID):
         with self.lock:
@@ -151,7 +203,136 @@ class History:
 
     def delete(self, tenant: UUID, identifier: UUID, *, checkpoint=False):
         with self.lock:
-            self.path(tenant, identifier, checkpoint=checkpoint).unlink(missing_ok=True)
+            path = self.path(tenant, identifier, checkpoint=checkpoint)
+            path.unlink(missing_ok=True)
+            if not checkpoint:
+                path.with_suffix(".receipt").unlink(missing_ok=True)
+
+
+def audit_artifact(snapshot, domain, row):
+    cleanup = snapshot.get("cleanup") or {}
+    values = row["configured"]
+    identifiers = {
+        "entra.applications": cleanup.get("app_object_id"),
+        "entra.service_principals": cleanup.get("principal_id"),
+    }
+    if identifiers.get(domain) == row["object_id"]:
+        return True
+    app_id = cleanup.get("app_client_id")
+    return bool(app_id and domain in identifiers and values.get("appId") == app_id)
+
+
+VOLATILE_DOMAINS = {
+    "defender.endpoint_machines",
+    "defender.antivirus_health",
+    "defender.device_vulnerabilities",
+    "defender.vulnerability_detail",
+    "defender.incidents",
+    "defender.alerts",
+    "defender.recommendations",
+    "secure_score.history",
+    "secure_score.detail",
+    "entra.authentication_registration",
+}
+
+
+def filtered_pages(pages, domain=None, search=None):
+    needle = search.casefold() if search else None
+    for index, page in enumerate(pages):
+        collection = page["collection"]
+        if domain and collection["domain"] != domain:
+            continue
+        if needle is None:
+            yield index, page
+            continue
+        matches = [
+            row
+            for row in collection["evidence"]
+            if needle
+            in json.dumps(
+                [row["object_id"], row["configured"]], ensure_ascii=False
+            ).casefold()
+        ]
+        if matches:
+            yield (
+                index,
+                page
+                | {
+                    "collection": collection
+                    | {
+                        "evidence": matches,
+                        "inventory_complete": False,
+                        "limitation": "retained_evidence_search_filter",
+                    }
+                },
+            )
+
+
+def snapshot_findings(snapshot):
+    """Report observed conditions with stable references and explicit scope."""
+    rules = {
+        "entra.conditional_access": (
+            "CA-REPORT-ONLY@1",
+            "state",
+            "enabledForReportingButNotEnforced",
+        ),
+        "intune.device_compliance": ("INTUNE-PASSWORD@1", "passwordRequired", False),
+        "defender.endpoint_machines": (
+            "ENDPOINT-INACTIVE@1",
+            "healthStatus",
+            "Inactive",
+        ),
+        "defender.vulnerability_detail": (
+            "CVE-VERIFIED-EXPLOIT@1",
+            "exploitVerified",
+            True,
+        ),
+    }
+    for index, page in enumerate(snapshot["pages"]):
+        collection = page["collection"]
+        domain = collection["domain"]
+        for row in collection["evidence"]:
+            if audit_artifact(snapshot, domain, row):
+                continue
+            values = row["configured"]
+            checks = []
+            if domain in rules:
+                rule, field, expected = rules[domain]
+                if (
+                    field not in row.get("truncated_fields", [])
+                    and values.get(field) == expected
+                ):
+                    checks.append(rule)
+            if domain in {"entra.applications", "entra.service_principals"}:
+                for field in ("passwordCredentials", "keyCredentials"):
+                    for credential in values.get(field) or []:
+                        try:
+                            start = datetime.fromisoformat(
+                                credential.get("startDateTime") or ""
+                            )
+                            end = datetime.fromisoformat(
+                                credential.get("endDateTime") or ""
+                            )
+                            if start.tzinfo and end.tzinfo and (end - start).days > 730:
+                                checks.append("APP-CREDENTIAL-LIFETIME@1")
+                                break
+                        except (TypeError, ValueError):
+                            continue
+            for control in dict.fromkeys(checks):
+                yield {
+                    "control_id": control,
+                    "confidence": "observed_property",
+                    "applicability": "observed_object_only",
+                    "coverage_limitations": [
+                        "Retained evidence only. Effective enforcement and tenant-wide coverage require corroboration."
+                    ],
+                    "evidence_reference": {
+                        "page_index": index,
+                        "domain": domain,
+                        "object_id": row["object_id"],
+                        "request_id": row.get("request_id"),
+                    },
+                }
 
 
 def comparable_targets(snapshot):
@@ -174,7 +355,12 @@ def comparable_targets(snapshot):
         ):
             targets[key] = None
             continue
-        rows = [row for page in pages for row in page["evidence"]]
+        rows = [
+            row
+            for page in pages
+            for row in page["evidence"]
+            if not audit_artifact(snapshot, target["domain"], row)
+        ]
         if any(
             row.get("redacted_fields") or row.get("truncated_fields") for row in rows
         ):
@@ -204,7 +390,31 @@ def compare(first, second):
     for key in sorted(before.keys() | after.keys()):
         left, right = before.get(key), after.get(key)
         target = json.loads(key)
-        if left is None or right is None or left[0] != right[0]:
+        if target["domain"] in VOLATILE_DOMAINS:
+            targets.append({"target": target, "status": "volatile_telemetry"})
+            continue
+        if target["domain"] in (
+            "entra.application_owners",
+            "entra.service_principal_owners",
+            "entra.application_role_grants",
+            "entra.federated_credentials",
+        ) and any(
+            target.get("parent_id")
+            and target["parent_id"]
+            in {
+                (snapshot.get("cleanup") or {}).get("app_object_id"),
+                (snapshot.get("cleanup") or {}).get("principal_id"),
+            }
+            for snapshot in (first, second)
+        ):
+            targets.append({"target": target, "status": "temporary_audit_artifact"})
+            continue
+        if left is not None and right is not None and left[0] != right[0]:
+            targets.append(
+                {"target": target, "status": "collector_or_projection_changed"}
+            )
+            continue
+        if left is None or right is None:
             targets.append({"target": target, "status": "coverage_not_comparable"})
             continue
         a, b = left[1], right[1]

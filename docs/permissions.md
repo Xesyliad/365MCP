@@ -87,3 +87,16 @@ Defender for Endpoint `Vulnerability.Read.All` app role as tenant machine
 vulnerability relationships. The browser displays the plan before Microsoft
 sign-in and explicit provisioning approval. Profile execution requires the
 broker lease's exact approved collector set.
+
+### Expanded Entra profile
+
+The comprehensive and Entra profiles now include registration and legacy MFA,
+Conditional Access references, application owners and effective grants, consent
+and cross-tenant policy, and role and privileged-group schedules. The plan
+retains distinct permission rows for all roles actually requested. When a
+selected role already covers another collector's documented permission,
+the broker reuses it. Examples are directory role management for PIM directory
+schedules and rules, and group read access for transitive membership.
+The existing broker delegated provisioning scopes are unchanged. Review
+`plan_audit` for the exact live manifest. PIM and authentication reporting
+depend on tenant entitlement.

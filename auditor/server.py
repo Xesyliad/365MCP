@@ -28,7 +28,12 @@ from auditor.build_info import build_revision
 from auditor.config import CertificateToken, Tenant
 from auditor.correlation import correlate_device as correlate_device_evidence
 from auditor.graph import Graph
-from auditor.history import History, aggregate_snapshot
+from auditor.history import (
+    History,
+    aggregate_snapshot,
+    filtered_pages,
+    snapshot_findings,
+)
 from auditor.history import compare as compare_history
 from auditor.jobs import (
     MAX_JOB_PAGES,
@@ -61,7 +66,7 @@ MAX_REQUEST = 32 * 1024
 
 
 class Access:
-    def __init__(self, app, tenant: Tenant):
+    def __init__(self, app, tenant: Tenant, recover=None):
         self.app = app
         self.tenant = tenant
         self.endpoint = f"{tenant.host}:{tenant.port}"
@@ -69,10 +74,17 @@ class Access:
         self.allowance = 30.0
         self.updated = time.monotonic()
         self.active = 0
+        self.recover = recover
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
-            await self.app(scope, receive, send)
+            task = asyncio.create_task(self.recover()) if self.recover else None
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             return
         if scope["type"] != "http":
             return
@@ -827,7 +839,15 @@ def create_app(
     async def audit_history(
         tenant_id: UUID,
         action: Literal[
-            "seal", "list", "metadata", "page", "bulk", "aggregate", "compare", "delete"
+            "seal",
+            "list",
+            "metadata",
+            "page",
+            "bulk",
+            "aggregate",
+            "compare",
+            "delete",
+            "findings",
         ],
         snapshot_id: UUID | None = None,
         job_id: UUID | None = None,
@@ -835,6 +855,9 @@ def create_app(
         page_index: Annotated[int, Field(ge=0, lt=PROFILE_MAX_PAGES)] | None = None,
         session_id: UUID | None = None,
         page_limit: Annotated[int, Field(ge=1, le=8)] = 4,
+        domain: Domain | None = None,
+        search: Annotated[str, Field(min_length=2, max_length=100)] | None = None,
+        finding_offset: Annotated[int, Field(ge=0, le=10_000)] = 0,
     ) -> dict[str, JsonValue]:
         """Seal, compare, retrieve or delete tenant-scoped encrypted job snapshots."""
         authorize(tenant_id)
@@ -880,8 +903,53 @@ def create_app(
                 "other_snapshot_id": str(other_snapshot_id),
                 "targets": compare_history(snapshot, other),
             }
+        if action == "findings":
+            from itertools import islice
+
+            rows = await asyncio.to_thread(
+                lambda: list(
+                    islice(
+                        snapshot_findings(snapshot),
+                        finding_offset,
+                        finding_offset + 101,
+                    )
+                )
+            )
+            return {
+                "snapshot_id": str(snapshot_id),
+                "findings": rows[:100],
+                "next_finding_offset": finding_offset + 100
+                if len(rows) > 100 and finding_offset < 10_000
+                else None,
+            }
         if action == "aggregate":
+            if domain or search:
+                snapshot["pages"] = [
+                    page
+                    for _, page in filtered_pages(snapshot["pages"], domain, search)
+                ]
             return {"snapshot_id": str(snapshot_id), **aggregate_snapshot(snapshot)}
+        if (
+            action == "metadata"
+            and snapshot.get("access_mode") == "interactive_session"
+        ):
+            receipt = await asyncio.to_thread(
+                history.cleanup_receipt, tenant_id, snapshot_id, snapshot
+            )
+            if interactive and (not receipt or receipt["reconciliation_required"]):
+                try:
+                    status = await leased_jobs(tenant_id, snapshot_id).graph.request()
+                except ValueError:
+                    status = None
+                if status:
+                    receipt = await asyncio.to_thread(
+                        history.cleanup_receipt,
+                        tenant_id,
+                        snapshot_id,
+                        snapshot,
+                        status,
+                    )
+            snapshot["cleanup_receipt"] = receipt
         pages = snapshot.pop("pages")
         if action == "bulk":
             start_at = page_index or 0
@@ -891,10 +959,24 @@ def create_app(
                 and len(json.dumps(pages[start_at:end_at]).encode()) > 350_000
             ):
                 end_at -= 1
+            if domain or search:
+                selected = []
+                for index, page in filtered_pages(pages[start_at:], domain, search):
+                    if selected and (
+                        len(selected) >= page_limit
+                        or len(json.dumps([*selected, page]).encode()) > 350_000
+                    ):
+                        end_at = start_at + index
+                        break
+                    selected.append(page | {"source_page_index": start_at + index})
+                else:
+                    end_at = len(pages)
+            else:
+                selected = pages[start_at:end_at]
             return {
                 "snapshot_id": str(snapshot_id),
                 "page_index": start_at,
-                "pages": pages[start_at:end_at],
+                "pages": selected,
                 "next_page_index": end_at if end_at < len(pages) else None,
             }
 
@@ -998,7 +1080,23 @@ def create_app(
             control, result, dependency, credential_max_days or 730
         )
 
-    app = Access(mcp.streamable_http_app(), tenant)
+    async def recover_profiles():
+        for name in await asyncio.to_thread(history.checkpoints, tenant.tenant_id):
+            try:
+                identifier = UUID(name)
+                lease = leased_jobs(tenant.tenant_id, identifier).graph
+                progress = await orchestrator.status(lease)
+                if progress["resumable"]:
+                    await orchestrator.status(lease, resume=True)
+                    task = orchestrator.tasks.get(identifier)
+                    if task:
+                        await task
+            except (ValueError, OSError):
+                LOG.info("profile_recovery_unavailable tenant=%s", tenant.tenant_id)
+
+    app = Access(
+        mcp.streamable_http_app(), tenant, recover_profiles if orchestrator else None
+    )
     return (
         OAuthIngress(app, tenant, broker_public_host)
         if broker_key and broker_public_host

@@ -21,11 +21,21 @@ ELEVATED_SCOPES = ["Application.ReadWrite.All", "AppRoleAssignment.ReadWrite.All
 
 def plan(domains):
     rows = {}
-    for domain in sorted(set(domains)):
+    selected = set(domains)
+    permissions = {REGISTRY[Domain(domain)].permission for domain in selected}
+    alternatives = {
+        "RoleAssignmentSchedule.Read.Directory": "RoleManagement.Read.Directory",
+        "RoleEligibilitySchedule.Read.Directory": "RoleManagement.Read.Directory",
+        "RoleManagementPolicy.Read.Directory": "RoleManagement.Read.Directory",
+        "GroupMember.ReadBasic.All": "Group.Read.All",
+    }
+    for domain in sorted(selected):
         entry = REGISTRY[Domain(domain)]
         if "Write" in entry.permission or ".Read" not in entry.permission:
             raise ValueError("Permission is outside the read-only catalogue")
-        key = (entry.provider, entry.permission)
+        alternative = alternatives.get(entry.permission)
+        permission = alternative if alternative in permissions else entry.permission
+        key = (entry.provider, permission)
         rows.setdefault(key, []).append(domain)
     return [
         {
@@ -272,6 +282,7 @@ class MicrosoftOperations:
         if record["state"] == "cleaned":
             return True
         record["state"] = "cleanup_pending"
+        record.setdefault("cleanup_started_at", datetime.now(UTC).isoformat())
         journal.put(tenant, session, record)
         app_id = record["app_client_id"]
         if not app_id:
@@ -298,6 +309,16 @@ class MicrosoftOperations:
             if identifier
         ):
             return False
+        record["cleanup_verification"] = {
+            "application_absent": True if record["app_object_id"] else None,
+            "service_principal_absent": True if record["principal_id"] else None,
+            "grant_verification": (
+                "granting_service_principal_absent"
+                if record["principal_id"]
+                else "no_verified_service_principal"
+            ),
+        }
+        record["cleanup_completed_at"] = datetime.now(UTC).isoformat()
         record["state"] = "cleaned"
         journal.put(tenant, session, record)
         return True
