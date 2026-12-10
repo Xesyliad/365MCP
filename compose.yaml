@@ -1,6 +1,9 @@
 services:
   auditor:
-    build: .
+    build:
+      context: .
+      args:
+        SOURCE_REVISION: ${SOURCE_REVISION:-unknown}
     init: true
     read_only: true
     cap_drop: [ALL]

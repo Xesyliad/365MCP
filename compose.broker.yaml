@@ -11,7 +11,10 @@ services:
         bind:
           create_host_path: false
   broker:
-    build: .
+    build:
+      context: .
+      args:
+        SOURCE_REVISION: ${SOURCE_REVISION:-unknown}
     command: [uvicorn, auditor.broker:from_files, --factory, --host, 0.0.0.0, --port, "8080", --no-access-log, --no-proxy-headers, --limit-concurrency, "24", --timeout-keep-alive, "5"]
     init: true
     read_only: true

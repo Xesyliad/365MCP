@@ -30,9 +30,10 @@ from starlette.responses import (
 )
 from starlette.routing import Route
 
+from auditor.build_info import build_revision
 from auditor.config import DirectSession
 from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
-from auditor.readiness import application_token, wait_for_readiness
+from auditor.readiness import TokenTimingSession, application_token, wait_for_readiness
 from auditor.registry import Provider
 
 TTL = 600
@@ -197,6 +198,13 @@ def create_broker(
             "engineer_reminder": f"Confirm removal of {record['application_name']} and its enterprise application and grants."
         }
 
+    async def build_identity(request: Request):
+        if not authenticated(request):
+            return JSONResponse(
+                {"error": "unauthorized"}, status_code=401, headers=HEADERS
+            )
+        return JSONResponse({"revision": build_revision()}, headers=HEADERS)
+
     async def manage(request: Request):
         if not authenticated(request):
             return JSONResponse(
@@ -287,6 +295,7 @@ def create_broker(
                         "session_id": str(identifier),
                         "state": record["state"],
                         "live_audit_authorized": False,
+                        "permission_readiness": record.get("permission_readiness"),
                         "cleanup": cleanup_report(tenant, identifier),
                     },
                     headers=HEADERS,
@@ -631,6 +640,7 @@ def create_broker(
 
     return Starlette(
         routes=[
+            Route("/internal/build", build_identity, methods=["GET"]),
             Route("/internal/{tenant:uuid}/sessions", manage, methods=["POST"]),
             Route(
                 "/internal/{tenant:uuid}/sessions/{session_id:uuid}",
@@ -692,14 +702,17 @@ def from_files():
         journal.recover()
 
     def audit_client(tenant, client_id, key):
-        return msal.ConfidentialClientApplication(
+        transport = TokenTimingSession()
+        client = msal.ConfidentialClientApplication(
             client_id,
             client_credential=key,
             authority=f"https://login.microsoftonline.com/{tenant}",
             instance_discovery=False,
-            http_client=DirectSession(),
+            http_client=transport,
             token_cache=msal.TokenCache(),
         )
+        client.token_timing_transport = transport
+        return client
 
     return create_broker(
         registration,

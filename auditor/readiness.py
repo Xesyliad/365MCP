@@ -5,7 +5,10 @@ import base64
 import json
 import time
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
+from auditor.config import DirectSession
 from auditor.graph import Graph
 from auditor.planning import RESOURCE_IDS
 from auditor.registry import REGISTRY, Domain, Provider
@@ -21,13 +24,46 @@ AMBIGUOUS_DENIALS = {
 }
 
 
+class TokenTimingSession(DirectSession):
+    """Capture only timestamps from a direct Entra token POST."""
+
+    last_exchange = None
+
+    def request(self, method, url, **kwargs):
+        started = time.time()
+        response = super().request(method, url, **kwargs)
+        if method.upper() == "POST" and urlsplit(url).path.endswith(
+            "/oauth2/v2.0/token"
+        ):
+            completed = time.time()
+            try:
+                server_clock = parsedate_to_datetime(
+                    response.headers.get("Date", "")
+                ).timestamp()
+            except (ValueError, OverflowError, TypeError):
+                server_clock = None
+            self.last_exchange = {
+                "broker_request_started_unix": round(started, 3),
+                "broker_response_received_unix": round(completed, 3),
+                "entra_response_date_unix": server_clock,
+                "entra_date_minus_broker_midpoint_seconds": (
+                    round(server_clock - (started + completed) / 2, 3)
+                    if server_clock is not None
+                    else None
+                ),
+            }
+        return response
+
+
 class ReadinessError(ValueError):
     def __init__(self, reason, *, retryable=False, **details):
         super().__init__(reason)
         self.details = {"reason": reason, "retryable": retryable, **details}
 
 
-def application_token(token, tenant, record, provider, expected_roles):
+def application_token(
+    token, tenant, record, provider, expected_roles, *, acquisition=None
+):
     """Check claims on tokens obtained directly from MSAL; the resource authorizes use."""
     try:
         if len(token) > 32_768:
@@ -65,14 +101,40 @@ def application_token(token, tenant, record, provider, expected_roles):
     ):
         raise ReadinessError("token_identity_or_audience_mismatch")
     expiration, issued = claims.get("exp"), claims.get("iat")
+    broker_now = time.time()
+    created = datetime.fromisoformat(record["created_at"]).timestamp()
+
+    def timestamp(name):
+        value = claims.get(name)
+        return value if type(value) is int and 0 <= value <= 253402300799 else None
+
+    timestamps = {
+        "application_creation_reference_unix": created,
+        "token_iat_unix": timestamp("iat"),
+        "token_nbf_unix": timestamp("nbf"),
+        "token_exp_unix": timestamp("exp"),
+        "broker_validation_unix": round(broker_now, 3),
+        "iat_minus_application_creation_seconds": timestamp("iat") - created
+        if timestamp("iat") is not None
+        else None,
+        "iat_minus_broker_validation_seconds": round(timestamp("iat") - broker_now, 3)
+        if timestamp("iat") is not None
+        else None,
+    } | (acquisition or {})
     if (
         type(expiration) is not int
         or type(issued) is not int
-        or expiration <= time.time()
+        or expiration <= broker_now
     ):
-        raise ReadinessError("token_expired_or_invalid", retryable=True)
-    if issued < datetime.fromisoformat(record["created_at"]).timestamp():
-        raise ReadinessError("token_predates_temporary_application", retryable=True)
+        raise ReadinessError(
+            "token_expired_or_invalid", retryable=True, token_timing=timestamps
+        )
+    if issued < created:
+        raise ReadinessError(
+            "token_predates_temporary_application",
+            retryable=True,
+            token_timing=timestamps,
+        )
     raw_roles = claims.get("roles", [])
     if not isinstance(raw_roles, list) or not all(
         isinstance(role, str) for role in raw_roles
@@ -139,7 +201,23 @@ async def wait_for_readiness(
                     raise ReadinessError(
                         "application_token_not_issued", retryable=transient
                     )
-                token = application_token(raw, tenant, record, provider, required)
+                source = response.get("token_source")
+                if source not in ("cache", "identity_provider", "broker"):
+                    source = None
+                exchange = getattr(
+                    getattr(audit, "token_timing_transport", None),
+                    "last_exchange",
+                    None,
+                )
+                token = application_token(
+                    raw,
+                    tenant,
+                    record,
+                    provider,
+                    required,
+                    acquisition={"msal_token_source": source}
+                    | (exchange if source == "identity_provider" and exchange else {}),
+                )
                 for permission in (
                     item for item in permissions if item["provider"] == provider
                 ):

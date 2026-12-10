@@ -6,5 +6,8 @@ COPY --from=uv /uv /usr/local/bin/uv
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project --no-cache
 COPY auditor/ auditor/
+ARG SOURCE_REVISION=unknown
+RUN printf '%s\n' "$SOURCE_REVISION" > /app/BUILD_REVISION
+LABEL org.opencontainers.image.revision="$SOURCE_REVISION"
 USER 65532:65532
 CMD ["uvicorn", "auditor.server:from_files", "--factory", "--host", "0.0.0.0", "--port", "8443", "--ssl-certfile", "/run/auditor/tls.crt", "--ssl-keyfile", "/run/auditor/tls.key", "--no-proxy-headers", "--no-access-log", "--limit-concurrency", "24", "--timeout-keep-alive", "5"]

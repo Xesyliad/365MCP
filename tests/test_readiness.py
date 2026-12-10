@@ -150,3 +150,45 @@ def test_readiness_reacquires_with_a_new_cache_and_bounds_denials(
         assert "private diagnostic" not in str(events)
 
     asyncio.run(run())
+
+
+def test_timestamp_diagnostics_survive_retry_and_terminal_exhaustion():
+    record = record_fixture()
+    created = datetime.fromisoformat(record["created_at"]).timestamp()
+    issued = int(created) - 120
+    encoded = token_fixture(["Policy.Read.All"], iat=issued, nbf=issued - 5)
+    events = []
+
+    class Client:
+        token_timing_transport = type(
+            "Exchange",
+            (),
+            {"last_exchange": {"entra_response_date_unix": int(time.time())}},
+        )()
+
+        def acquire_token_for_client(self, scopes):
+            return {"access_token": encoded, "token_source": "identity_provider"}
+
+    async def run():
+        with pytest.raises(ReadinessError, match="readiness_retry_exhausted"):
+            await wait_for_readiness(
+                TENANT,
+                record,
+                PERMISSIONS,
+                Client,
+                lambda: True,
+                events.append,
+                delays=(0,),
+            )
+        assert [event["state"] for event in events] == ["retrying", "failed"]
+        for event in events:
+            timing = event["token_timing"]
+            assert timing["token_iat_unix"] == issued
+            assert timing["token_nbf_unix"] == issued - 5
+            assert timing["application_creation_reference_unix"] == created
+            assert timing["iat_minus_application_creation_seconds"] == issued - created
+            assert timing["msal_token_source"] == "identity_provider"
+            assert timing["entra_response_date_unix"] > created
+            assert encoded not in str(event)
+
+    asyncio.run(run())

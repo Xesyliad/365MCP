@@ -24,6 +24,7 @@ from auditor.assessment import (
     assess,
     assess_observation,
 )
+from auditor.build_info import build_revision
 from auditor.config import CertificateToken, Tenant
 from auditor.correlation import correlate_device as correlate_device_evidence
 from auditor.graph import Graph
@@ -299,8 +300,27 @@ def create_app(
     async def discover_tenant(tenant_id: UUID) -> dict[str, JsonValue]:
         """Confirm tenant scope and discover supported configuration capabilities."""
         authorize(tenant_id)
+        broker_revision = None
+        if broker_key:
+            try:
+                async with httpx.AsyncClient(
+                    trust_env=False, follow_redirects=False, timeout=2
+                ) as client:
+                    response = await client.get(
+                        "http://broker:8080/internal/build",
+                        headers={"Authorization": f"Bearer {broker_key}"},
+                    )
+                    response.raise_for_status()
+                    revision = response.json().get("revision")
+                    if isinstance(revision, str) and re.fullmatch(
+                        r"[0-9a-f]{40}", revision
+                    ):
+                        broker_revision = revision
+            except (httpx.HTTPError, ValueError, AttributeError):
+                pass
         return {
             "tenant_id": str(tenant.tenant_id),
+            "build_revisions": {"auditor": build_revision(), "broker": broker_revision},
             "cloud": "global",
             "evidence_mode": "live",
             "schema_version": "2.0",

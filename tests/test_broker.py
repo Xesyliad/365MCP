@@ -147,3 +147,46 @@ def test_concurrent_sessions_have_independent_launches_and_expire(monkeypatch):
             ).status_code == 404
 
     asyncio.run(run())
+
+
+def test_persisted_timing_is_exposed_only_within_tenant_scope(tmp_path, monkeypatch):
+    from auditor import broker as broker_module
+    from auditor.provisioning import Journal
+
+    journal = Journal(tmp_path / "cleanup.sqlite3")
+    revision = "a1" * 20
+    monkeypatch.setattr(broker_module, "build_revision", lambda: revision)
+    record = {
+        "state": "cleaned",
+        "operator": "synthetic",
+        "application_name": "365MCP-Audit-test",
+        "permission_readiness": {
+            "state": "failed",
+            "token_timing": {
+                "token_iat_unix": 10,
+                "application_creation_reference_unix": 11,
+            },
+        },
+    }
+    journal.put(TENANT, OTHER, record)
+
+    async def run():
+        broker = create_broker(REGISTRATION, KEY, lambda tenant: None, journal=journal)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=broker),
+            base_url="https://audit.example.invalid",
+        ) as client:
+            headers = {"Authorization": f"Bearer {KEY}"}
+            assert (await client.get("/internal/build")).status_code == 401
+            assert (await client.get("/internal/build", headers=headers)).json() == {
+                "revision": revision
+            }
+            endpoint = f"/internal/{TENANT}/sessions/{OTHER}"
+            state = (await client.get(endpoint, headers=headers)).json()
+            assert state["permission_readiness"] == record["permission_readiness"]
+            assert state["live_audit_authorized"] is False
+            assert (
+                await client.get(f"/internal/{OTHER}/sessions/{OTHER}", headers=headers)
+            ).status_code == 404
+
+    asyncio.run(run())
