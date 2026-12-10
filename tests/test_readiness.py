@@ -64,7 +64,12 @@ def test_token_identity_checks_fail_closed(claim):
         (["missing", "success"], None, 2),
         (["cached", "success"], None, 2),
         (["pregrant", "success"], None, 2),
-        (["expired", "success"], None, 2),
+        (["expired", "success"], "token_expired_or_invalid", 1),
+        (["replication", "success"], None, 2),
+        (["replication", "replication", "replication"], "readiness_retry_exhausted", 3),
+        (["unrelated401", "success"], "permanent_provider_denial", 1),
+        (["old_principal", "success"], "permanent_provider_denial", 1),
+        (["deadline", "success"], "permission_readiness_deadline", 1),
         (["backdated"], None, 1),
     ],
 )
@@ -121,13 +126,15 @@ def test_readiness_reacquires_with_a_new_cache_and_bounds_denials(
                 return httpx.Response(
                     200, stream=httpx.ByteStream(b'{"isEnabled":true}')
                 )
-            code = (
-                "LicenseNotFound"
-                if outcome == "licence"
-                else "Authorization_RequestDenied"
-            )
+            code = {
+                "licence": "LicenseNotFound",
+                "replication": "Authorization_IdentityNotFound",
+                "old_principal": "Authorization_IdentityNotFound",
+                "deadline": "Authorization_IdentityNotFound",
+                "unrelated401": "InvalidAuthenticationToken",
+            }.get(outcome, "Authorization_RequestDenied")
             return httpx.Response(
-                403,
+                403 if outcome in {"licence", "denied"} else 401,
                 headers={"request-id": str(REQUEST_ID)},
                 json={
                     "error": {
@@ -143,27 +150,43 @@ def test_readiness_reacquires_with_a_new_cache_and_bounds_denials(
     async def run():
         operation = wait_for_readiness(
             TENANT,
-            record_fixture(),
+            record_fixture()
+            | {
+                "state": "checking_permissions",
+                "principal_created_at_unix": time.time()
+                - (180 if outcomes[0] == "old_principal" else 5),
+            },
             PERMISSIONS,
             create,
             lambda: True,
             events.append,
             probe=probe,
-            delays=(0, 0),
+            delays=(60, 60) if outcomes[0] == "deadline" else (0, 0),
+            deadline=time.monotonic() + 15,
         )
         if expected:
             with pytest.raises(ReadinessError, match=expected):
                 await operation
             assert events[-1]["state"] == "failed"
-            assert events[-1]["request_ids"] == [str(REQUEST_ID)]
-            assert events[-1]["http_status"] == 403
-            assert events[-1]["graph_error_code"] in {
-                "LicenseNotFound",
-                "Authorization_RequestDenied",
-            }
+            if outcomes[0] != "expired":
+                assert events[-1]["request_ids"] == [str(REQUEST_ID)]
+                assert events[-1]["http_status"] == (
+                    403 if outcomes[0] in {"licence", "denied"} else 401
+                )
         else:
             assert await operation is clients[-1]
             assert events[-1]["state"] == "ready"
+        history = events[-1]["attempt_history"]
+        assert [row["attempt"] for row in history] == list(range(1, attempts + 1))
+        if outcomes[0] in {"replication", "deadline"}:
+            assert history[0]["retry_classification"] == "transient"
+            assert history[0]["graph_error_code"] == "Authorization_IdentityNotFound"
+            assert (
+                history[0]["token_timing"]["msal_token_source"] == "identity_provider"
+            )
+            assert history[0]["elapsed_since_provisioning_seconds"] > 0
+        if outcomes[0] in {"unrelated401", "old_principal", "expired"}:
+            assert history[0]["retry_classification"] == "terminal"
         assert len(clients) == attempts
         assert set(requests).isdisjoint(
             {"stale", "missing", "cached", "pregrant", "expired"}
@@ -207,8 +230,9 @@ def test_timestamp_diagnostics_survive_retry_and_terminal_exhaustion():
                 events.append,
                 delays=(0,),
             )
-        assert [event["state"] for event in events] == ["retrying", "failed"]
-        for event in events:
+        history = events[-1]["attempt_history"]
+        assert [event["state"] for event in history] == ["retrying", "failed"]
+        for event in history:
             timing = event["token_timing"]
             assert timing["token_iat_unix"] == issued
             assert timing["token_nbf_unix"] == issued - 5

@@ -34,7 +34,12 @@ from auditor.build_info import build_revision
 from auditor.config import DirectSession
 from auditor.profiles import profile_domains
 from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
-from auditor.readiness import TokenTimingSession, application_token, wait_for_readiness
+from auditor.readiness import (
+    READINESS_SECONDS,
+    TokenTimingSession,
+    application_token,
+    wait_for_readiness,
+)
 from auditor.registry import Provider
 
 TTL = 600
@@ -195,7 +200,11 @@ def create_broker(
         record = journal.get(tenant, identifier) if journal else None
         if not record:
             return None
-        return {key: value for key, value in record.items() if key != "operator"} | {
+        return {
+            key: value
+            for key, value in record.items()
+            if key not in {"operator", "permission_readiness"}
+        } | {
             "engineer_reminder": f"Confirm removal of {record['application_name']} and its enterprise application and grants."
         }
 
@@ -627,8 +636,14 @@ def create_broker(
                                         record["permission_readiness"] = details
                                         journal.put(session.tenant, identifier, record)
 
+                                deadline = min(
+                                    time.monotonic() + READINESS_SECONDS,
+                                    session.expires,
+                                )
                                 try:
-                                    async with asyncio.timeout(90):
+                                    async with asyncio.timeout(
+                                        max(0, deadline - time.monotonic())
+                                    ):
                                         audit = await readiness_check(
                                             session.tenant,
                                             record,
@@ -640,16 +655,20 @@ def create_broker(
                                             ),
                                             active,
                                             publish,
+                                            deadline=deadline,
                                         )
                                 except TimeoutError:
-                                    publish(
-                                        (session.readiness or {})
-                                        | {
-                                            "state": "failed",
-                                            "reason": "permission_readiness_deadline",
-                                            "retryable": False,
-                                        }
-                                    )
+                                    latest = dict(session.readiness or {})
+                                    history = latest.pop("attempt_history", [])
+                                    terminal = latest | {
+                                        "state": "failed",
+                                        "reason": "permission_readiness_deadline",
+                                        "retry_classification": "terminal",
+                                        "retryable": False,
+                                    }
+                                    if latest.get("state") == "checking":
+                                        history.append(terminal)
+                                    publish(terminal | {"attempt_history": history})
                                     raise
                                 if not active():
                                     raise ValueError(

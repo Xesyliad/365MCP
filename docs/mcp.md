@@ -186,3 +186,19 @@ retained broker journal. Verification fields missing from older journal records
 remain unknown. The original sealed cleanup observation and hash stay intact.
 Review the final receipt and confirm removal of the named application and its
 enterprise application and grants.
+
+During initial provisioning, Graph HTTP 401 with the exact error code
+`Authorization_IdentityNotFound` can be retried while the verified service
+principal is at most 90 seconds old. This classification requires an active
+session and a fresh, exact-scope token that passed all local checks. Each retry
+reacquires tokens and reruns the mandatory probes within the 90-second readiness
+deadline and remaining lease. Backoff increases with jitter. Other HTTP 401
+errors remain terminal. Microsoft documents the directory replication behaviour
+without identifying this particular Graph error code as transient.
+[Microsoft Entra eventual consistency](https://devblogs.microsoft.com/identity/designing-for-eventual-consistency-for-microsoft-entra/)
+
+`permission_readiness.attempt_history` provides one bounded result per completed
+attempt, including the elapsed provisioning time, retry classification, sanitized
+provider code and request IDs, verified probes and token timing where available.
+An in-flight timeout records a terminal deadline outcome. Neither token contents
+nor upstream error messages are included.

@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import random
 import time
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -14,6 +15,7 @@ from auditor.planning import RESOURCE_IDS
 from auditor.registry import REGISTRY, Domain, Provider
 
 TIMESTAMP_TOLERANCE_SECONDS = 330
+READINESS_SECONDS = 90
 BACKOFF = (1, 2, 4, 8, 16, 30)
 TEMPORARY_TOKEN_ERRORS = {"temporarily_unavailable", "server_error", "invalid_client"}
 AMBIGUOUS_DENIALS = {
@@ -143,9 +145,7 @@ def application_token(
         or issued > broker_now + 5
         or ("nbf" in claims and (nbf is None or nbf > broker_now or nbf >= expiration))
     ):
-        raise ReadinessError(
-            "token_expired_or_invalid", retryable=True, token_timing=timestamps
-        )
+        raise ReadinessError("token_expired_or_invalid", token_timing=timestamps)
     if issued < freshness_reference - TIMESTAMP_TOLERANCE_SECONDS:
         raise ReadinessError(
             "token_timestamp_outside_tolerance",
@@ -182,21 +182,42 @@ async def wait_for_readiness(
     *,
     probe=probe_domain,
     delays=BACKOFF,
+    deadline=None,
 ):
+    if deadline is None:
+        deadline = time.monotonic() + READINESS_SECONDS
+    history = []
     last_retry = None
-    for index in range(len(delays) + 1):
+    created = datetime.fromisoformat(record["created_at"]).timestamp()
+
+    def record_event(event):
+        history.append(event)
+        publish(event | {"attempt_history": list(history)})
+
+    def check_active():
         if not active():
             raise ReadinessError("audit_session_ended")
+        if time.monotonic() >= deadline:
+            raise ReadinessError("permission_readiness_deadline")
+
+    for index in range(len(delays) + 1):
         attempt = index + 1
+        context = {
+            "attempt": attempt,
+            "elapsed_since_provisioning_seconds": round(time.time() - created, 3),
+        }
         scope_only = []
         verified_probes = []
         token_timing = {}
-        provider = None
+        provider = domain = None
         try:
+            check_active()
+            publish(context | {"state": "checking", "attempt_history": list(history)})
             # A fresh MSAL client with an empty token cache for every attempt.
             audit = create_client()
             for entry in sorted({item["provider"] for item in permissions}):
                 provider = Provider(entry)
+                domain = None
                 required = {
                     item["permission"]
                     for item in permissions
@@ -268,6 +289,7 @@ async def wait_for_readiness(
                         scope_only.extend(candidates)
                         continue
                     domain = eligible[0]
+                    check_active()
                     observation = await probe(tenant, domain, raw)
                     if observation.limitation == "permission_or_service_access_denied":
                         code = (observation.upstream_error_code or "").lower()
@@ -275,11 +297,25 @@ async def wait_for_readiness(
                             observation.upstream_http_status == 403
                             and code in AMBIGUOUS_DENIALS
                         )
+                        principal_created = record.get("principal_created_at_unix")
+                        identity_replication = (
+                            provider is Provider.GRAPH
+                            and observation.upstream_http_status == 401
+                            and code == "authorization_identitynotfound"
+                            and record.get("state") == "checking_permissions"
+                            and bool(record.get("principal_id"))
+                            and type(principal_created) in (int, float)
+                            and 0
+                            <= time.time() - principal_created
+                            <= READINESS_SECONDS
+                        )
                         raise ReadinessError(
-                            "provider_access_not_ready"
+                            "graph_identity_replication_pending"
+                            if identity_replication
+                            else "provider_access_not_ready"
                             if ambiguous
                             else "permanent_provider_denial",
-                            retryable=ambiguous,
+                            retryable=identity_replication or ambiguous,
                             domain=domain,
                             token_timing=timing,
                             graph_error_code=observation.upstream_error_code,
@@ -325,29 +361,62 @@ async def wait_for_readiness(
                     claims_only_domains=scope_only,
                     token_timing_by_provider=token_timing,
                 )
-            if not active():
-                raise ReadinessError("audit_session_ended")
-            publish(
-                {
+            check_active()
+            record_event(
+                context
+                | {
                     "state": "ready",
-                    "attempt": attempt,
+                    "retry_classification": "none",
+                    "last_retry": last_retry,
                     "claims_only_domains": scope_only,
                     "verified_probes": verified_probes,
                     "token_timing_by_provider": token_timing,
-                    "last_retry": last_retry,
                 }
             )
             return audit
+        except asyncio.CancelledError:
+            publish(
+                context
+                | {
+                    "state": "checking",
+                    "provider": provider,
+                    "domain": domain,
+                    "token_timing_by_provider": token_timing,
+                    "verified_probes": verified_probes,
+                    "elapsed_since_provisioning_seconds": round(
+                        time.time() - created, 3
+                    ),
+                    "attempt_history": list(history),
+                }
+            )
+            raise
         except ReadinessError as error:
-            details = error.details | {"attempt": attempt, "provider": provider}
+            classification = "transient" if error.details["retryable"] else "terminal"
+            details = (
+                context
+                | error.details
+                | {
+                    "provider": provider,
+                    "retry_classification": classification,
+                    "elapsed_since_provisioning_seconds": round(
+                        time.time() - created, 3
+                    ),
+                    "token_timing_by_provider": token_timing,
+                    "verified_probes": verified_probes,
+                }
+            )
             retry = error.details["retryable"] and index < len(delays)
-            if not retry:
+            delay = delays[index] * random.uniform(0.8, 1.2) if retry else 0
+            deadline_reached = retry and time.monotonic() + delay >= deadline
+            if not retry or deadline_reached:
                 reason = (
-                    "readiness_retry_exhausted"
+                    "permission_readiness_deadline"
+                    if deadline_reached
+                    else "readiness_retry_exhausted"
                     if error.details["retryable"]
                     else str(error)
                 )
-                publish(
+                record_event(
                     details
                     | {
                         "state": "failed",
@@ -357,9 +426,10 @@ async def wait_for_readiness(
                     }
                 )
                 raise ReadinessError(reason) from None
-            last_retry = details | {
+            retry_event = details | {
                 "state": "retrying",
-                "retry_after_seconds": delays[index],
+                "retry_after_seconds": round(delay, 3),
             }
-            publish(last_retry)
-            await asyncio.sleep(delays[index])
+            last_retry = retry_event
+            record_event(retry_event)
+            await asyncio.sleep(delay)

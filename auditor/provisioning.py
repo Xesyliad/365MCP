@@ -238,6 +238,7 @@ class MicrosoftOperations:
         if principal.get("appId") != record["app_client_id"]:
             raise ValueError("Provisioned principal identity mismatch")
         principal_id = record["principal_id"] = str(UUID(principal["id"]))
+        record["principal_created_at_unix"] = datetime.now(UTC).timestamp()
         record["uncertain_write"] = False
         journal.put(tenant, session, record)
         for resource, role in grants:

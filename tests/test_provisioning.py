@@ -120,7 +120,10 @@ def test_interactive_server_requires_broker_and_no_legacy_fallback():
         create_app(tenant, None)
 
 
-def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_path):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_browser_approval_provisions_only_after_second_callback_and_cleans(
+    tmp_path, timeout
+):
     from urllib.parse import urlsplit
 
     from auditor.broker import Registration, create_broker
@@ -176,8 +179,11 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
     ).decode()
     sample_token = f"synthetic.{payload}.signature"
 
-    async def readiness(_, __, ___, make, active, publish):
+    async def readiness(_, __, ___, make, active, publish, *, deadline):
         assert active()
+        if timeout:
+            publish({"state": "checking", "attempt": 1, "attempt_history": []})
+            raise TimeoutError
         publish({"state": "ready", "attempt": 1})
         return make()
 
@@ -260,9 +266,22 @@ def test_browser_approval_provisions_only_after_second_callback_and_cleans(tmp_p
             ).status_code == 200
             for _ in range(100):
                 state = (await browser.get(base)).json()
-                if state["state"] == "ready":
+                if state["state"] == ("cleaned" if timeout else "ready"):
                     break
                 await asyncio.sleep(0.01)
+            if timeout:
+                assert not state["live_audit_authorized"]
+                assert state["state"] == "cleaned"
+                assert (
+                    state["permission_readiness"]["reason"]
+                    == "permission_readiness_deadline"
+                )
+                assert (
+                    state["permission_readiness"]["attempt_history"][-1]["attempt"] == 1
+                )
+                assert (await browser.post(tokens)).status_code == 403
+                assert events == ["provisioned", "cleaned"]
+                return
             assert state["live_audit_authorized"]
             assert "broker-secret" not in str(state)
             assert (await browser.post(tokens)).json()["access_token"] == sample_token
