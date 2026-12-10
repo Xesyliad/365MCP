@@ -148,11 +148,9 @@ consolidates provider permissions across root collectors and dependent targets.
    sign-in. Treat counts as observations within the retained evidence and review
    the snapshot's limitations before drawing completeness conclusions.
 
-Each audit is bounded by the live lease and a 20-minute collection window,
-768 discovered targets, 1,024 retained pages, 80 pages per target, and 16 MiB of
-projected evidence. Dependent expansion retains up to 120 CVE metadata targets,
-240 Intune setting definitions, and 30 Secure Score details. Profile audits run
-one at a time per auditor deployment. Checkpoints and sealed evidence are encrypted.
+Profile audits run one at a time per auditor deployment and are bounded by the
+live lease and a 20-minute collection window. Checkpoints and sealed evidence
+are encrypted.
 
 ## Production hardening
 
@@ -169,8 +167,10 @@ device vulnerability relationships can use up to 200 pages and the provider
 collector's 10,000-record tracking bound. Up to 300 observed CVEs receive details
 ranked by known exploitability, severity, active device exposure and total
 observed exposure. A cold cache has no prior exploitability data. Up to 400
-Intune setting definitions are expanded. Other dependent collectors have
-domain-specific caps. Secure Score reads projected controls with history rows
+Intune setting definitions are expanded. Successful definition and CVE metadata
+reads are cached in process for one hour and 15 minutes respectively, with
+tenant-scoped keys and a fresh lease check on reuse. Other dependent collectors
+have domain-specific caps. Secure Score reads projected controls with history rows
 to avoid separate detail requests. Review coverage and limitations with each
 snapshot.
 

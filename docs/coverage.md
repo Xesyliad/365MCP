@@ -99,3 +99,14 @@ tenant-wide privileged-group inventory. Registration-driven legacy MFA collectio
 is bounded and uses the beta endpoint. Retained evidence distinguishes
 configured policy, declared application access and provider-observed grants.
 Missing or truncated evidence does not establish absence.
+
+### Historical control mappings
+
+Historical findings include bounded Conditional Access overlap observations,
+MFA configuration and built-in phishing-resistant strength identification,
+tenant-wide delegated administrative grants, role overlap, exact directory
+device ID matches, stale endpoint telemetry and divergent password settings
+on compliance policies assigned to the same explicit group. The versioned MFA
+mapping links to ASD Essential Eight and Microsoft Entra guidance as supporting
+configuration evidence. It does not assign an Essential Eight maturity level.
+CIS control mappings remain pending a licensing and version review.

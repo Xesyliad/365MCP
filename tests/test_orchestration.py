@@ -220,3 +220,53 @@ def test_cleanup_receipt_binds_hash_and_preserves_original(tmp_path):
     path.write_bytes(path.read_bytes()[:-1] + b"!")
     with pytest.raises(ValueError, match="integrity"):
         retained.cleanup_receipt(TENANT, session, original)
+
+
+def test_snapshot_correlations_preserve_evidence_and_do_not_infer_missing_devices():
+    from auditor.snapshot_analysis import correlate_snapshot
+
+    def projected(domain, identifier, values):
+        return {
+            "target_index": 0,
+            "collection": {
+                "domain": domain,
+                "evidence": [{"object_id": identifier, "configured": values}],
+            },
+        }
+
+    device = str(POLICY)
+    conditions = {"users": {"includeUsers": ["All"]}}
+    pages = [
+        projected(Domain.ENTRA_DEVICES, "directory", {"deviceId": device}),
+        projected(Domain.MANAGED_DEVICES, "managed", {"azureADDeviceId": device}),
+        projected(
+            Domain.CONDITIONAL_ACCESS,
+            "mfa",
+            {
+                "state": "enabled",
+                "conditions": conditions,
+                "grantControls": {"operator": "AND", "builtInControls": ["mfa"]},
+            },
+        ),
+        projected(
+            Domain.CONDITIONAL_ACCESS,
+            "block",
+            {
+                "state": "enabled",
+                "conditions": conditions,
+                "grantControls": {"operator": "AND", "builtInControls": ["block"]},
+            },
+        ),
+    ]
+    findings = {
+        row["control_id"]: row
+        for row in correlate_snapshot({"pages": pages, "targets": []})
+    }
+    assert (
+        findings["CA-MFA-CONFIGURED@1"]["benchmark_mappings"][0]["relationship"]
+        == "supporting_configuration_only"
+    )
+    assert len(findings["CA-BLOCK-OVERLAP@1"]["evidence_references"]) == 2
+    match = findings["DEVICE-IDENTITY-MATCH@1"]
+    assert len(match["evidence_references"]) == 2
+    assert match["confidence"] == "exact_observed_identifier"

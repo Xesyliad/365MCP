@@ -58,6 +58,7 @@ from auditor.references import (
     static_references,
 )
 from auditor.registry import REGISTRY, Domain, Provider
+from auditor.snapshot_analysis import correlate_snapshot
 
 LOG = logging.getLogger("uvicorn.error")
 Continuation = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{32}$")]
@@ -904,12 +905,14 @@ def create_app(
                 "targets": compare_history(snapshot, other),
             }
         if action == "findings":
-            from itertools import islice
+            from itertools import chain, islice
 
             rows = await asyncio.to_thread(
                 lambda: list(
                     islice(
-                        snapshot_findings(snapshot),
+                        chain(
+                            snapshot_findings(snapshot), correlate_snapshot(snapshot)
+                        ),
                         finding_offset,
                         finding_offset + 101,
                     )
