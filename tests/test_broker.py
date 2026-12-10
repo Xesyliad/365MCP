@@ -379,3 +379,37 @@ def test_broker_starts_one_explicit_workload_approval_without_writes(tmp_path):
             assert closed.json()["state"] == "cancelled"
 
     asyncio.run(run())
+
+
+def test_graph_reconcile_rejects_pending_exchange_binding(tmp_path):
+    from auditor.provisioning import Journal
+
+    journal = Journal(tmp_path / "journal.sqlite")
+    identifier = UUID(int=18)
+    journal.put(
+        TENANT,
+        identifier,
+        {
+            "state": "cleanup_pending",
+            "operator": str(TENANT),
+            "exchange": {"state": "reconciliation_required"},
+        },
+    )
+    broker = create_broker(REGISTRATION, KEY, lambda _: None, journal=journal)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=broker),
+            base_url="https://audit.example.invalid",
+            headers={"Authorization": f"Bearer {KEY}"},
+        ) as client:
+            response = await client.post(
+                f"/internal/{TENANT}/sessions/{identifier}/reconcile"
+            )
+            assert response.status_code == 409
+            assert response.json() == {
+                "error": "exchange_reconciliation_requires_workload_administrator"
+            }
+            assert journal.get(TENANT, identifier)["state"] == "cleanup_pending"
+
+    asyncio.run(run())

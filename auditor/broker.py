@@ -6,6 +6,7 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -32,6 +33,18 @@ from starlette.routing import Route
 
 from auditor.build_info import build_revision
 from auditor.config import DirectSession
+from auditor.exchange_pilot import verified_cleanup
+from auditor.exchange_preflight import (
+    CONSENT_REQUIREMENTS,
+    TEST_TENANT,
+    verify_delegated_token,
+)
+from auditor.exchange_preflight import (
+    SCOPE as EXCHANGE_SCOPE,
+)
+from auditor.exchange_preflight import (
+    run_worker as run_exchange_worker,
+)
 from auditor.profiles import profile_domains
 from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
 from auditor.readiness import (
@@ -88,6 +101,9 @@ class Session:
     client: object | None = None
     credential_expires_at: str | None = None
     readiness: dict | None = None
+    preflight: dict | None = None
+    preflight_group: str | None = None
+    preflight_silent: bool = False
 
 
 def create_broker(
@@ -99,6 +115,7 @@ def create_broker(
     make_audit_client=None,
     microsoft=MicrosoftOperations,
     readiness_check=wait_for_readiness,
+    exchange_worker=None,
 ):
     if not re.fullmatch(r"[a-f0-9]{64}", internal_key):
         raise ValueError("Invalid broker control credential")
@@ -183,6 +200,7 @@ def create_broker(
             "state": session.status,
             "expires_in_seconds": max(0, int(session.expires - time.monotonic())),
             "scope": session.purpose,
+            "exchange_preflight": session.preflight,
             "broker_application_id": str(registration.client_id),
             "live_audit_authorized": session.status == "ready"
             and session.client is not None
@@ -237,26 +255,45 @@ def create_broker(
                         {"error": "plan_too_large"}, status_code=413, headers=HEADERS
                     )
             permissions = None
+            preflight = False
+            group = None
             if options:
                 try:
                     body = json.loads(options)
-                    if not isinstance(body, dict) or set(body) not in (
-                        {"audit_profile"},
-                        {"workloads"},
-                    ):
-                        raise ValueError("Invalid audit scope")
-                    permissions = plan(
-                        profile_domains(
-                            body.get("audit_profile"), body.get("workloads")
+                    if not isinstance(body, dict):
+                        raise TypeError("Invalid audit scope")
+                    if (
+                        set(body)
+                        in (
+                            {"exchange_preflight"},
+                            {"exchange_preflight", "role_group_id"},
                         )
-                    )
+                        and body.get("exchange_preflight") is True
+                    ):
+                        if tenant != TEST_TENANT or exchange_worker is None:
+                            return JSONResponse(
+                                {"error": "exchange_preflight_unavailable"},
+                                status_code=403,
+                                headers=HEADERS,
+                            )
+                        preflight = True
+                        if "role_group_id" in body:
+                            group = str(UUID(body["role_group_id"]))
+                    elif set(body) in ({"audit_profile"}, {"workloads"}):
+                        permissions = plan(
+                            profile_domains(
+                                body.get("audit_profile"), body.get("workloads")
+                            )
+                        )
+                    else:
+                        raise ValueError("Invalid audit scope")
                 except (ValueError, TypeError, KeyError):
                     return JSONResponse(
                         {"error": "invalid_audit_profile"},
                         status_code=400,
                         headers=HEADERS,
                     )
-                if not journal:
+                if not preflight and not journal:
                     return JSONResponse(
                         {"error": "provisioning_disabled"},
                         status_code=409,
@@ -265,6 +302,13 @@ def create_broker(
             identifier = uuid4()
             launch = secrets.token_urlsafe(32)
             session = Session(tenant, launch, time.monotonic() + TTL)
+            if preflight:
+                session.purpose = "exchange_preflight"
+                session.preflight_group = group
+                session.preflight = {
+                    "state": "identity_required",
+                    "requirements": CONSENT_REQUIREMENTS,
+                }
             if permissions is not None:
                 session.purpose = "provision"
                 session.status = "awaiting_approval"
@@ -283,6 +327,12 @@ def create_broker(
         session = sessions.get(identifier)
         record = journal.get(tenant, identifier) if journal else None
         if request.method == "POST":
+            if session and session.purpose == "exchange_preflight":
+                return JSONResponse(
+                    {"error": "exchange_preflight_read_only"},
+                    status_code=409,
+                    headers=HEADERS,
+                )
             action = request.path_params["action"]
             if not journal:
                 return JSONResponse(
@@ -321,6 +371,15 @@ def create_broker(
                 ):
                     return JSONResponse(
                         {"error": "cleanup_unavailable"}, status_code=409
+                    )
+                exchange = record.get("exchange")
+                if exchange is not None and not verified_cleanup(exchange):
+                    return JSONResponse(
+                        {
+                            "error": "exchange_reconciliation_requires_workload_administrator"
+                        },
+                        status_code=409,
+                        headers=HEADERS,
                     )
                 session = sessions[identifier] = Session(
                     tenant, None, time.monotonic() + TTL
@@ -476,6 +535,7 @@ def create_broker(
                 )
             purpose = {
                 "identity": "Verify your Microsoft identity.",
+                "exchange_preflight": "Verify your identity and check existing Exchange authorization for read-only RBAC discovery.",
                 "provision": "Approve creation and eventual deletion of one temporary audit application with the listed permissions.",
                 "cleanup": "Approve cleanup of the temporary application recorded for this session.",
             }[session.purpose]
@@ -494,7 +554,7 @@ def create_broker(
 
         def initiate():
             return make_client(session.tenant).initiate_auth_code_flow(
-                ELEVATED_SCOPES if session.purpose != "identity" else [],
+                ELEVATED_SCOPES if session.purpose in {"provision", "cleanup"} else [],
                 redirect_uri=registration.redirect_uri,
                 prompt="login",
                 response_mode="query",
@@ -575,13 +635,28 @@ def create_broker(
         flow, session.flow = session.flow, None
         session.status, session.browser = "verifying", None
 
+        delegated_error = None
+
         def verify():
+            nonlocal delegated_error
             if "error" in params:
                 return False
             response = make_client(session.tenant).acquire_token_by_auth_code_flow(
                 flow,
                 {"state": state, "code": params["code"]},
             )
+            if session.purpose == "exchange_preflight" and session.preflight_silent:
+                codes = response.get("error_codes")
+                error = response.get("error")
+                if isinstance(codes, list) and 65001 in codes:
+                    delegated_error = "consent_required"
+                elif isinstance(error, str) and error in {
+                    "consent_required",
+                    "login_required",
+                    "interaction_required",
+                    "account_selection_required",
+                }:
+                    delegated_error = error
             claims = response.get("id_token_claims", {})
             valid = (
                 claims.get("tid") == str(session.tenant)
@@ -598,6 +673,172 @@ def create_broker(
                 verified = await asyncio.to_thread(verify)
         except Exception:  # noqa: BLE001 - never expose authorization payloads
             verified = False
+        if session.purpose == "exchange_preflight":
+
+            def preflight_result(outcome, **details):
+                session.status = outcome
+                session.preflight = {
+                    "state": outcome,
+                    "requirements": CONSENT_REQUIREMENTS,
+                    **details,
+                }
+                response = PlainTextResponse(
+                    "Exchange preflight updated. Return to the audit client for results.",
+                    headers=HEADERS,
+                )
+                response.delete_cookie(
+                    cookie_name(state),
+                    path="/oauth/callback",
+                    secure=True,
+                    httponly=True,
+                    samesite="lax",
+                )
+                browser_event(request, "callback", 200, outcome, identifier)
+                return response
+
+            if session.status != "verifying" or session.expires <= time.monotonic():
+                return PlainTextResponse(
+                    "Sign-in session unavailable.", status_code=400, headers=HEADERS
+                )
+            if session.preflight_silent:
+                error = delegated_error or params.get("error")
+                if not verified:
+                    description = params.get("error_description", "")
+                    consent = (
+                        error == "consent_required" or "AADSTS65001:" in description
+                    )
+                    if consent:
+                        return preflight_result(
+                            "consent_required", silent_authorization="failed"
+                        )
+                    if error in {
+                        "login_required",
+                        "interaction_required",
+                        "account_selection_required",
+                    }:
+                        return preflight_result(
+                            "interaction_required", silent_authorization="failed"
+                        )
+                    return preflight_result(
+                        "exchange_authorization_failed", silent_authorization="failed"
+                    )
+                claims, token_result = verified
+                token = token_result.get("access_token")
+                upn = claims.get("preferred_username")
+                if (
+                    not isinstance(upn, str)
+                    or not re.fullmatch(r"[^\s@]{1,128}@[^\s@]{1,128}", upn)
+                    or not verify_delegated_token(
+                        token, session.tenant, session.operator, registration.client_id
+                    )
+                ):
+                    return preflight_result(
+                        "exchange_token_rejected", silent_authorization="failed"
+                    )
+                if session.expires - time.monotonic() < 40:
+                    return preflight_result(
+                        "exchange_preflight_expiring", silent_authorization="verified"
+                    )
+                reply = preflight_result(
+                    "exchange_discovery_running", silent_authorization="verified"
+                )
+
+                async def discover():
+                    if session.status != "exchange_discovery_running":
+                        return
+                    details = {}
+                    try:
+                        async with asyncio.timeout(38):
+                            details["evidence"] = await exchange_worker(
+                                internal_key,
+                                session.tenant,
+                                upn,
+                                token,
+                                session.preflight_group,
+                            )
+                        outcome = (
+                            "exchange_preflight_complete"
+                            if details["evidence"].get("status")
+                            == "read_only_discovery_observed"
+                            else "exchange_discovery_unavailable"
+                        )
+                    except (TimeoutError, httpx.HTTPError, ValueError, OSError):
+                        outcome = "exchange_worker_unavailable"
+                    if (
+                        session.status == "exchange_discovery_running"
+                        and session.expires > time.monotonic()
+                    ):
+                        session.status = outcome
+                        session.preflight = {
+                            "state": outcome,
+                            "requirements": CONSENT_REQUIREMENTS,
+                            "silent_authorization": "verified",
+                            **details,
+                        }
+
+                task = asyncio.create_task(discover())
+                background.add(task)
+                task.add_done_callback(background.discard)
+                return reply
+
+            if not verified:
+                return preflight_result("identity_verification_failed")
+            claims, _ = verified
+            if not isinstance(claims.get("oid"), str):
+                return preflight_result("identity_verification_failed")
+            session.operator = claims["oid"]
+            try:
+                async with operations:
+                    continuation = await asyncio.to_thread(
+                        lambda: make_client(session.tenant).initiate_auth_code_flow(
+                            [EXCHANGE_SCOPE],
+                            redirect_uri=registration.redirect_uri,
+                            prompt="none",
+                            response_mode="query",
+                            login_hint=claims.get("preferred_username"),
+                        )
+                    )
+                location = continuation["auth_uri"]
+                endpoint = urlsplit(location)
+                if (endpoint.scheme, endpoint.netloc, endpoint.path) != (
+                    "https",
+                    MICROSOFT_LOGIN,
+                    f"/{session.tenant}/oauth2/v2.0/authorize",
+                ):
+                    raise ValueError("Invalid Exchange authorization redirect")
+            except Exception:  # noqa: BLE001 - never expose authorization payloads
+                return preflight_result("exchange_authorization_failed")
+            if session.status != "verifying" or session.expires <= time.monotonic():
+                return PlainTextResponse(
+                    "Sign-in session unavailable.", status_code=400, headers=HEADERS
+                )
+            session.preflight_silent = True
+            session.flow = continuation
+            session.browser = secrets.token_urlsafe(32)
+            session.status = "awaiting_exchange_silent"
+            session.preflight = {
+                "state": session.status,
+                "requirements": CONSENT_REQUIREMENTS,
+            }
+            response = RedirectResponse(location, status_code=303, headers=HEADERS)
+            response.delete_cookie(
+                cookie_name(state),
+                path="/oauth/callback",
+                secure=True,
+                httponly=True,
+                samesite="lax",
+            )
+            response.set_cookie(
+                cookie_name(continuation["state"]),
+                session.browser,
+                max_age=TTL,
+                secure=True,
+                httponly=True,
+                samesite="lax",
+                path="/oauth/callback",
+            )
+            return response
+
         if session.status != "verifying" or session.expires <= time.monotonic():
             verified = False
         elif verified:
@@ -820,4 +1061,7 @@ def from_files():
         client,
         journal=journal,
         make_audit_client=audit_client,
+        exchange_worker=run_exchange_worker
+        if os.environ.get("EXCHANGE_PREFLIGHT_ENABLED") == "1"
+        else None,
     )

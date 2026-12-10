@@ -1,0 +1,17 @@
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS artifacts
+WORKDIR /opt
+RUN python -c 'import urllib.request as u; u.urlretrieve("https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/powershell-7.6.11-linux-x64.tar.gz","/tmp/pwsh.tar.gz"); u.urlretrieve("https://cdn.powershellgallery.com/packages/exchangeonlinemanagement.3.11.1.nupkg","/tmp/module.nupkg")' \
+ && printf '%s\n' '8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798  /tmp/pwsh.tar.gz' '0b412656b758d8ea57978af3ea6cd28db8443318c86cf52375545d4341e97591  /tmp/module.nupkg' | sha256sum -c \
+ && mkdir -p /opt/pwsh /opt/modules/ExchangeOnlineManagement/3.11.1 \
+ && tar -xzf /tmp/pwsh.tar.gz -C /opt/pwsh \
+ && python -m zipfile -e /tmp/module.nupkg /opt/modules/ExchangeOnlineManagement/3.11.1
+
+FROM mcr.microsoft.com/dotnet/runtime@sha256:521b9fe16b7ddb58d74c6b8c2a9a5cce1c1b75cfa9a76a51086a88362a10f4d8
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=artifacts /opt/pwsh /opt/pwsh
+COPY --from=artifacts /opt/modules /opt/modules
+COPY auditor/exchange_worker_http.py /worker/server.py
+COPY auditor/powershell/exchange_preflight.ps1 auditor/powershell/exchange_preflight_worker.ps1 /worker/
+ENV HOME=/tmp PSModulePath=/opt/modules POWERSHELL_TELEMETRY_OPTOUT=1 PYTHONDONTWRITEBYTECODE=1
+USER 65532:65532
+ENTRYPOINT ["python3", "/worker/server.py"]

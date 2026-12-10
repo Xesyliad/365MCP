@@ -6,12 +6,27 @@ $WarningPreference = 'SilentlyContinue'
 $VerbosePreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 try {
-    $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
+    if ($PSVersionTable.PSVersion.ToString() -ne '7.6.11') {
+        throw 'Unexpected PowerShell version'
+    }
+    $buffer = [char[]]::new(32769)
+    $length = [Console]::In.ReadBlock($buffer, 0, $buffer.Length)
+    if ($length -ge $buffer.Length) { throw 'Request size limit exceeded' }
+    $request = [string]::new($buffer, 0, $length) | ConvertFrom-Json -AsHashtable
+    [Array]::Clear($buffer)
+    if ($request -isnot [System.Collections.IDictionary] -or $request.Count -ne 3 -or
+        -not $request.Contains('tenant_id') -or -not $request.Contains('organization') -or
+        -not $request.Contains('access_token')) {
+        throw 'Unexpected worker request fields'
+    }
+    if ($request.access_token -isnot [string] -or $request.access_token.Length -lt 1 -or $request.access_token.Length -gt 32768) {
+        throw 'Invalid authorization input'
+    }
     $tenant = [guid]$request.tenant_id
     if ($request.organization -notmatch '^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}\.onmicrosoft\.com$') {
         throw 'Invalid organization'
     }
-    Import-Module ExchangeOnlineManagement -RequiredVersion ([version]$request.module_version)
+    Import-Module ExchangeOnlineManagement -RequiredVersion 3.11.1
     Connect-ExchangeOnline -AccessToken $request.access_token -Organization $request.organization `
         -CommandName Get-OrganizationConfig,Get-TransportConfig -ShowBanner:$false -SkipLoadingFormatData | Out-Null
     $connections = @(Get-ConnectionInformation)

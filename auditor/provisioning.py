@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from auditor.exchange_pilot import verified_cleanup
 from auditor.planning import RESOURCE_IDS
 from auditor.registry import REGISTRY, Domain
 
@@ -82,7 +83,20 @@ class Journal:
                 "SELECT tenant,session,record FROM lifecycle"
             ).fetchall():
                 record = json.loads(raw)
-                if record["state"] not in {"cleaned", "cleanup_pending"}:
+                exchange = record.get("exchange")
+                pending_exchange = exchange is not None and not verified_cleanup(
+                    exchange
+                )
+                if pending_exchange:
+                    exchange["state"] = "reconciliation_required"
+                    if not exchange.get("reconciliation_reason"):
+                        exchange["reconciliation_reason"] = (
+                            "exchange_cleanup_after_restart"
+                        )
+                if pending_exchange or record["state"] not in {
+                    "cleaned",
+                    "cleanup_pending",
+                }:
                     record["state"] = "cleanup_pending"
                     db.execute(
                         "UPDATE lifecycle SET record=? WHERE tenant=? AND session=?",
@@ -282,11 +296,7 @@ class MicrosoftOperations:
         if not record:
             return True
         exchange = record.get("exchange")
-        if exchange and (
-            exchange.get("state") != "cleaned"
-            or exchange.get("membership_absent") is not True
-            or exchange.get("reference_absent") is not True
-        ):
+        if exchange is not None and not verified_cleanup(exchange):
             record["state"] = "cleanup_pending"
             record.setdefault("cleanup_started_at", datetime.now(UTC).isoformat())
             journal.put(tenant, session, record)

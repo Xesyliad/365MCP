@@ -59,3 +59,11 @@ The combined SharePoint, OneDrive and licensing pilot passed live collection
 and cleanup on `592ec39`. One approval granted exactly two roles. Both
 targets finished, retaining six subscription records and one settings record.
 Independent SharePoint admin center corroboration remains pending.
+
+The licensing projection correction passed integration acceptance on
+`3ae1ac0`. Both selected collectors completed without failures, truncation or
+outstanding targets. Six subscription records retained 110 service-plan
+entries, including all 102 E5 entries, with 109 distinct IDs, one repeated
+ID and zero invalid IDs. Independent counting, SharePoint comparison and
+findings, the authenticated cleanup receipt and post-cleanup denial passed.
+Licensing is accepted. Reopen only if new evidence identifies a defect.

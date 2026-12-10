@@ -1,0 +1,23 @@
+services:
+  broker:
+    environment:
+      EXCHANGE_PREFLIGHT_ENABLED: "1"
+  exchange-preflight:
+    build:
+      context: .
+      dockerfile: Dockerfile.exchange-preflight
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    volumes:
+      - type: bind
+        source: ${BROKER_CONTROL_FILE:?Set the broker control credential file}
+        target: /run/exchange-preflight/control.key
+        read_only: true
+        bind:
+          create_host_path: false

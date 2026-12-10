@@ -282,14 +282,11 @@ class OAuthIngress:
                 "content-type",
                 "content-security-policy",
             }
-            response = Response(
-                reply.content,
-                status_code=reply.status_code,
-                headers={
-                    name: value
-                    for name, value in reply.headers.items()
-                    if name in allowed
-                },
+            response = Response(reply.content, status_code=reply.status_code)
+            response.raw_headers.extend(
+                (name.lower(), value)
+                for name, value in reply.headers.raw
+                if name.decode("ascii").lower() in allowed
             )
             reason = "broker_response"
         except (httpx.HTTPError, ValueError):
@@ -779,6 +776,8 @@ def create_app(
             session_id: UUID | None = None,
             audit_profile: AuditProfile | None = None,
             workloads: WorkloadSelection | None = None,
+            exchange_preflight: bool = False,
+            role_group_id: UUID | None = None,
         ) -> dict[str, JsonValue]:
             """Start or manage a Microsoft sign-in session. Identity verification alone grants no live audit access."""
             authorize(tenant_id)
@@ -792,6 +791,12 @@ def create_app(
             if (action == "approve") != (domains is not None):
                 raise ValueError("Only approve accepts collector domains")
             profile_requested = audit_profile is not None or workloads is not None
+            if exchange_preflight and (action != "start" or profile_requested):
+                raise ValueError("Exchange preflight is a standalone start operation")
+            if role_group_id is not None and not exchange_preflight:
+                raise ValueError(
+                    "A role group ID is only accepted for Exchange preflight"
+                )
             if profile_requested:
                 if action != "start" or orchestrator is None:
                     raise ValueError(
@@ -835,6 +840,15 @@ def create_app(
                         json=(
                             {"domains": domains}
                             if domains is not None
+                            else (
+                                {"exchange_preflight": True}
+                                | (
+                                    {"role_group_id": str(role_group_id)}
+                                    if role_group_id
+                                    else {}
+                                )
+                            )
+                            if exchange_preflight
                             else {"audit_profile": audit_profile}
                             if audit_profile
                             else {"workloads": workloads}
@@ -842,6 +856,23 @@ def create_app(
                             else None
                         ),
                     )
+                    if exchange_preflight and response.status_code == 403:
+                        return {
+                            "state": "exchange_preflight_unavailable",
+                            "live_audit_authorized": False,
+                        }
+                    if (
+                        action == "reconcile"
+                        and response.status_code == 409
+                        and response.json().get("error")
+                        == "exchange_reconciliation_requires_workload_administrator"
+                    ):
+                        return {
+                            "state": "cleanup_pending",
+                            "reconciliation_required": True,
+                            "reason": "exchange_reconciliation_requires_workload_administrator",
+                            "live_audit_authorized": False,
+                        }
                     response.raise_for_status()
                     return response.json()
             except (httpx.HTTPError, ValueError):
