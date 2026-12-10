@@ -202,3 +202,15 @@ attempt, including the elapsed provisioning time, retry classification, sanitize
 provider code and request IDs, verified probes and token timing where available.
 An in-flight timeout records a terminal deadline outcome. Neither token contents
 nor upstream error messages are included.
+
+When a browser opens an approval link with the ChatGPT referral tag
+`utm_source=chatgpt.com`, the auditor redirects GET and HEAD requests to the
+same path with the query removed. The approval form submits to that clean
+address. Other launch queries and tagged POST requests are rejected. Only the
+successful approval POST consumes the launch token.
+
+For browser errors, capture the `X-365MCP-Request-ID` response header and the
+Cloudflare Ray ID if available. The auditor and broker record the route class,
+outcome, and applicable session and request IDs. The logs omit OAuth paths and
+query contents, headers containing credentials, launch tokens, and redirect
+destinations.

@@ -47,6 +47,7 @@ MAX_SESSIONS = 32
 COOKIE = "__Secure-365mcp-oauth"
 HEADERS = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 MICROSOFT_LOGIN = "login.microsoftonline.com"
+LOG = logging.getLogger("uvicorn.error")
 
 
 class Registration(BaseModel):
@@ -409,8 +410,22 @@ def create_broker(
     def cookie_name(state):
         return f"{COOKIE}-{hashlib.sha256(state.encode()).hexdigest()[:16]}"
 
+    def browser_event(request, route, status, reason, identifier=None):
+        request_id = request.headers.get("x-365mcp-request-id", "")
+        LOG.info(
+            "oauth_broker route=%s method=%s session=%s status=%s reason=%s request_id=%s",
+            route,
+            request.method,
+            identifier or "-",
+            status,
+            reason,
+            request_id if re.fullmatch(r"[0-9a-f]{32}", request_id) else "-",
+        )
+
     async def start(request: Request):
+        identifier = request.path_params["session_id"]
         if not browser_host(request):
+            browser_event(request, "launch", 400, "invalid_host", identifier)
             return PlainTextResponse(
                 "Invalid callback host.", status_code=400, headers=HEADERS
             )
@@ -422,6 +437,7 @@ def create_broker(
             or not session.launch
             or not hmac.compare_digest(session.launch.encode(), launch.encode())
         ):
+            browser_event(request, "launch", 404, "launch_unavailable", identifier)
             return PlainTextResponse(
                 "Sign-in link expired or already used.",
                 status_code=404,
@@ -487,6 +503,7 @@ def create_broker(
             ):
                 raise ValueError("Unexpected Microsoft authorization host")
             if session.status != "starting" or session.expires <= time.monotonic():
+                browser_event(request, "launch", 404, "session_ended", identifier)
                 return PlainTextResponse(
                     "Sign-in session unavailable.", status_code=404, headers=HEADERS
                 )
@@ -505,10 +522,12 @@ def create_broker(
                 samesite="lax",
                 path="/oauth/callback",
             )
+            browser_event(request, "launch", 303, "microsoft_redirect", identifier)
             return response
         except Exception:  # noqa: BLE001 - protocol errors may contain sensitive values
             if session.status == "starting":
                 session.status = "failed"
+            browser_event(request, "launch", 502, "oauth_start_failed", identifier)
             return PlainTextResponse(
                 "Microsoft sign-in could not be started.",
                 status_code=502,
@@ -517,6 +536,7 @@ def create_broker(
 
     async def callback(request: Request):
         if not browser_host(request) or len(request.scope["query_string"]) > 8192:
+            browser_event(request, "callback", 400, "invalid_host_or_query_limit")
             return PlainTextResponse(
                 "Invalid OAuth response.", status_code=400, headers=HEADERS
             )
@@ -525,12 +545,13 @@ def create_broker(
         if len(params.getlist("state")) != 1 or (
             len(params.getlist("code")) + len(params.getlist("error")) != 1
         ):
+            browser_event(request, "callback", 400, "invalid_oauth_parameters")
             return PlainTextResponse(
                 "Invalid OAuth response.", status_code=400, headers=HEADERS
             )
         state = params["state"]
         cookie = request.cookies.get(cookie_name(state), "")
-        for session in sessions.values():
+        for identifier, session in sessions.items():
             if (
                 session.flow
                 and hmac.compare_digest(session.flow["state"].encode(), state.encode())
@@ -539,6 +560,7 @@ def create_broker(
             ):
                 break
         else:
+            browser_event(request, "callback", 400, "state_or_browser_binding_invalid")
             return PlainTextResponse(
                 "Sign-in response expired or invalid.", status_code=400, headers=HEADERS
             )
@@ -584,11 +606,6 @@ def create_broker(
                 if not token or not set(ELEVATED_SCOPES).issubset(granted):
                     session.status, verified = "failed", False
                 else:
-                    identifier = next(
-                        key
-                        for key, candidate in sessions.items()
-                        if candidate is session
-                    )
                     session.admin_token = token
                     session.expires = time.monotonic() + max(
                         0, min(int(token_result.get("expires_in", 0)) - 120, 23 * 3600)
@@ -696,6 +713,13 @@ def create_broker(
             else "Microsoft sign-in could not be verified.",
             status_code=200 if verified else 400,
             headers=HEADERS,
+        )
+        browser_event(
+            request,
+            "callback",
+            response.status_code,
+            "verified" if verified else "verification_failed",
+            identifier,
         )
         response.delete_cookie(
             cookie_name(state),

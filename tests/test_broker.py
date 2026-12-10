@@ -242,3 +242,97 @@ def test_profile_has_one_explicit_browser_approval_without_writes(tmp_path):
             assert journal.get(TENANT, UUID(started["session_id"])) is None
 
     asyncio.run(run())
+
+
+def test_public_approval_tracks_safe_diagnostics_and_canonicalizes_referral(
+    tmp_path, monkeypatch, caplog
+):
+    from types import SimpleNamespace
+
+    from auditor.provisioning import Journal
+    from auditor.server import OAuthIngress
+
+    class Identity:
+        def initiate_auth_code_flow(self, scopes, **kwargs):
+            return {
+                "state": "synthetic-oauth-state",
+                "auth_uri": f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize",
+            }
+
+    broker = create_broker(
+        REGISTRATION,
+        KEY,
+        lambda _: Identity(),
+        journal=Journal(tmp_path / "journal.sqlite"),
+    )
+    browser_front = OAuthIngress(
+        None, SimpleNamespace(host="127.0.0.1", port=8443), "audit.example.invalid"
+    )
+    client_type = httpx.AsyncClient
+
+    async def run():
+        async with (
+            client_type(
+                transport=httpx.ASGITransport(app=broker), base_url="http://broker:8080"
+            ) as internal,
+            client_type(
+                transport=httpx.ASGITransport(app=browser_front),
+                base_url="https://audit.example.invalid",
+            ) as browser,
+        ):
+            monkeypatch.setattr(
+                "auditor.server.httpx.AsyncClient",
+                lambda **options: client_type(
+                    transport=httpx.ASGITransport(app=broker), **options
+                ),
+            )
+            started = (
+                await internal.post(
+                    f"/internal/{TENANT}/sessions",
+                    headers={"Authorization": f"Bearer {KEY}"},
+                    json={"audit_profile": "comprehensive"},
+                )
+            ).json()
+            launch = urlsplit(started["authorization_url"]).path
+            tagged = launch + "?utm_source=chatgpt.com"
+            for method in ("GET", "HEAD"):
+                clean = await browser.request(method, tagged)
+                assert clean.status_code == 303 and clean.headers["location"] == launch
+                assert clean.headers["cache-control"] == "no-store"
+                assert clean.headers["referrer-policy"] == "no-referrer"
+            assert (await browser.post(tagged)).status_code == 400
+            assert (
+                await browser.get(tagged + "&other=secret-query")
+            ).status_code == 400
+            rendered = await browser.get(tagged, follow_redirects=True)
+            assert rendered.status_code == 200
+            assert '<form method="post">' in rendered.text
+            assert (await browser.head(launch)).status_code == 200
+            redirect = await browser.post(launch)
+            assert redirect.status_code == 303
+            assert (
+                redirect.headers["location"]
+                == f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize"
+            )
+            assert (await browser.post(launch)).status_code == 404
+            assert redirect.headers["x-365mcp-request-id"] in caplog.text
+            callback = await browser.get(
+                "/oauth/callback?state=fake-secret-state&code=fake-secret-code"
+            )
+            assert callback.status_code == 400
+
+            assert (
+                "canonical_launch" in caplog.text
+                and "microsoft_redirect" in caplog.text
+            )
+            assert "state_or_browser_binding_invalid" in caplog.text
+            assert started["session_id"] in caplog.text
+            assert launch.rsplit("/", 1)[-1] not in caplog.text
+            assert "secret-query" not in caplog.text
+            assert (
+                "fake-secret-code" not in caplog.text
+                and "fake-secret-state" not in caplog.text
+            )
+
+    with caplog.at_level("INFO", logger="uvicorn.error"):
+        asyncio.run(run())

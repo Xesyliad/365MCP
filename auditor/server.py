@@ -8,7 +8,7 @@ import time
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -181,9 +181,13 @@ class OAuthIngress:
 
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "")
+        callback = path == "/oauth/callback"
+        launch = re.fullmatch(
+            r"/oauth/start/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/[A-Za-z0-9_-]{43}",
+            path,
+        )
         if scope["type"] != "http" or not (
-            path == "/oauth/callback"
-            or re.fullmatch(r"/oauth/start/[0-9a-f-]{36}/[A-Za-z0-9_-]{43}", path)
+            callback or launch or path.startswith("/oauth/start/")
         ):
             await self.app(scope, receive, send)
             return
@@ -191,21 +195,58 @@ class OAuthIngress:
         hosts = [value for name, value in headers if name == b"host"]
         cookies = [value for name, value in headers if name == b"cookie"]
         query = scope["query_string"]
-        if (
-            len(hosts) != 1
-            or hosts[0] not in self.allowed_hosts
-            or scope["method"]
-            not in ({"GET"} if path == "/oauth/callback" else {"GET", "HEAD", "POST"})
-            or len(query) > 8192
-            or len(cookies) > 1
-            or sum(map(len, cookies)) > 4096
-            or (path != "/oauth/callback" and query)
-        ):
-            await Response(status_code=400)(scope, receive, send)
+        method = scope["method"]
+        methods = {"GET"} if callback else {"GET", "HEAD", "POST"}
+        request_id = uuid4().hex
+        rays = [value for name, value in headers if name == b"cf-ray"]
+        ray = (
+            rays[0].decode("ascii")
+            if len(rays) == 1 and re.fullmatch(rb"[0-9a-f]{16,32}-[A-Z]{3}", rays[0])
+            else "-"
+        )
+
+        async def send_result(response, reason):
+            response.headers["X-365MCP-Request-ID"] = request_id
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            LOG.info(
+                "oauth_ingress route=%s method=%s session=%s status=%s reason=%s request_id=%s edge_ray=%s",
+                "callback" if callback else "launch",
+                method if method in methods else "unsupported",
+                launch[1] if launch else "-",
+                response.status_code,
+                reason,
+                request_id,
+                ray,
+            )
+            await response(scope, receive, send)
+
+        reason = None
+        if not callback and not launch:
+            await send_result(Response(status_code=404), "invalid_launch_path")
+            return
+        if len(hosts) != 1 or hosts[0] not in self.allowed_hosts:
+            reason = "invalid_host"
+        elif method not in methods:
+            reason = "invalid_method"
+        elif len(query) > 8192:
+            reason = "query_limit"
+        elif len(cookies) > 1 or sum(map(len, cookies)) > 4096:
+            reason = "cookie_limit"
+        elif launch and query:
+            if method in {"GET", "HEAD"} and query == b"utm_source=chatgpt.com":
+                await send_result(
+                    Response(status_code=303, headers={"Location": path}),
+                    "canonical_launch",
+                )
+                return
+            reason = "unexpected_launch_query"
+        if reason:
+            await send_result(Response(status_code=400), reason)
             return
         if self.slots.locked():
-            await Response(status_code=429, headers={"Retry-After": "2"})(
-                scope, receive, send
+            await send_result(
+                Response(status_code=429, headers={"Retry-After": "2"}), "capacity"
             )
             return
         try:
@@ -218,7 +259,10 @@ class OAuthIngress:
                 ) as client,
             ):
                 url = httpx.URL(f"http://broker:8080{path}").copy_with(query=query)
-                forwarded = [(b"host", self.public_host.encode())]
+                forwarded = [
+                    (b"host", self.public_host.encode()),
+                    (b"x-365mcp-request-id", request_id.encode()),
+                ]
                 if cookies:
                     forwarded.append((b"cookie", cookies[0]))
                 reply = await client.request(scope["method"], url, headers=forwarded)
@@ -239,9 +283,11 @@ class OAuthIngress:
                     if name in allowed
                 },
             )
+            reason = "broker_response"
         except (httpx.HTTPError, ValueError):
-            response = Response(status_code=503, headers={"Cache-Control": "no-store"})
-        await response(scope, receive, send)
+            response = Response(status_code=503)
+            reason = "broker_unavailable"
+        await send_result(response, reason)
 
 
 def create_app(
