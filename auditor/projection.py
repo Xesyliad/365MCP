@@ -10,6 +10,7 @@ IDENTIFIER = r"^[A-Za-z0-9_-][A-Za-z0-9_.=-]{0,255}$"
 MAX_VALUES = 100
 MAX_TEXT = 2048
 MAX_FIELDS_BYTES = 12_000
+MAX_SERVICE_PLANS_PER_SKU = 256
 
 NESTED_FIELDS = {
     "servicePlans": "servicePlanId servicePlanName provisioningStatus appliesTo",
@@ -168,6 +169,7 @@ def bounded(value, fields, truncated, redacted, path, control_limit):
     if isinstance(value, list):
         limit = {
             "controlScores": control_limit,
+            "servicePlans": MAX_SERVICE_PLANS_PER_SKU,
             "appRoles": 1000,
             "oauth2PermissionScopes": 1000,
         }.get(key, MAX_VALUES)

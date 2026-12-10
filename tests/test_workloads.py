@@ -286,3 +286,55 @@ def test_sharepoint_findings_keep_absent_invitation_setting_unknown():
         finding["effective_enforcement"] == "unverified"
         for finding in by_field.values()
     )
+
+
+@pytest.mark.parametrize(
+    ("count", "retained", "truncated"), [(150, 150, False), (257, 256, True)]
+)
+def test_service_plan_projection_has_a_licensing_specific_bound(
+    count, retained, truncated
+):
+    from auditor.history import aggregate_snapshot
+
+    plans = [
+        {
+            "servicePlanId": str(UUID(int=n + 100)),
+            "servicePlanName": f"SYNTHETIC_SERVICE_PLAN_{n}",
+            "provisioningStatus": "Success",
+            "appliesTo": "User",
+        }
+        for n in range(count)
+    ]
+    payload = {
+        "value": [
+            {"id": "sku-one", "servicePlans": plans},
+            {
+                "id": "sku-two",
+                "servicePlans": [plans[0], {"servicePlanName": "UNKNOWN_ID"}],
+            },
+        ]
+    }
+    graph = Graph(
+        lambda: "synthetic",
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, stream=httpx.ByteStream(json.dumps(payload).encode())
+            )
+        ),
+    )
+    result = asyncio.run(graph.collect(TENANT, Domain.SERVICE_ENTITLEMENTS, 2, None))
+    assert len(result.evidence[0].configured["servicePlans"]) == retained
+    assert ("servicePlans" in result.evidence[0].truncated_fields) is truncated
+    assert (
+        result.inventory_complete
+        and result.projected_properties_complete is not truncated
+    )
+    aggregate = aggregate_snapshot(
+        {"pages": [{"collection": result.model_dump(mode="json")}], "failures": []}
+    )
+    licensing = aggregate["workload_observations"]["tenant_subscriptions"]
+    assert licensing["retained_service_plan_entries"] == retained + 2
+    assert licensing["observed_service_plan_count"] == retained
+    assert licensing["repeated_service_plan_id_entries"] == 1
+    assert licensing["service_plan_entries_without_valid_id"] == 1
+    assert licensing["inventory_coverage"] == ("partial" if truncated else "complete")

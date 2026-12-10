@@ -539,6 +539,8 @@ def aggregate_snapshot(snapshot):
     cves = set()
     devices = set()
     entitlement_plans = set()
+    entitlement_plan_entries = 0
+    entitlement_plan_identified_entries = 0
     entitlement_pages = []
     sharepoint_pages = []
     for page in snapshot["pages"]:
@@ -551,10 +553,14 @@ def aggregate_snapshot(snapshot):
             entitlement_pages.append(collection)
             for row in collection["evidence"]:
                 for plan in row["configured"].get("servicePlans") or []:
-                    if isinstance(plan, dict) and isinstance(
-                        plan.get("servicePlanId"), str
-                    ):
-                        entitlement_plans.add(plan["servicePlanId"])
+                    if isinstance(plan, dict):
+                        entitlement_plan_entries += 1
+                        try:
+                            identifier = UUID(plan.get("servicePlanId") or "")
+                        except (AttributeError, TypeError, ValueError):
+                            continue
+                        entitlement_plan_identified_entries += 1
+                        entitlement_plans.add(identifier)
         if domain == "sharepoint.tenant_settings":
             sharepoint_pages.append(collection)
         if domain == "defender.device_vulnerabilities":
@@ -592,6 +598,17 @@ def aggregate_snapshot(snapshot):
             "tenant_subscriptions": {
                 "api_access": licensing_access,
                 "observed_service_plan_count": len(entitlement_plans)
+                if licensing_reads
+                else None,
+                "retained_service_plan_entries": entitlement_plan_entries
+                if licensing_reads
+                else None,
+                "repeated_service_plan_id_entries": entitlement_plan_identified_entries
+                - len(entitlement_plans)
+                if licensing_reads
+                else None,
+                "service_plan_entries_without_valid_id": entitlement_plan_entries
+                - entitlement_plan_identified_entries
                 if licensing_reads
                 else None,
                 "inventory_coverage": (

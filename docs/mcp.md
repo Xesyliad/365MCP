@@ -258,3 +258,16 @@ session start and orchestration start. The manifest contains only
 inventory and effective enforcement. `audit_history findings` evaluates
 retained SharePoint configuration with versioned rules and reports missing,
 truncated or unsupported property values as unknown.
+
+The accepted combined SharePoint and licensing pilot on `592ec39` completed
+both targets with six subscription records and one SharePoint settings record.
+The authenticated receipt and post-cleanup denial passed. The accepted
+snapshot has 85 retained service-plan entries and 84 distinct plan IDs because
+one plan ID occurs in two subscriptions. `observed_service_plan_count` counts
+distinct valid IDs. The aggregate separately returns retained entry count,
+repeated-ID count and entries without valid IDs.
+
+Licensing keeps a maximum of 256 entries per SKU and a 48 KiB projected SKU
+budget. Reaching either bound marks the nested projection partial. SKU
+inventory completeness, nested projection completeness, user assignment,
+provider provisioning state and effective enforcement remain separate.

@@ -688,7 +688,9 @@ class Graph:
                                 domain, item, fields, redacted=redacted
                             )
                             remaining = (
-                                60_000
+                                48 * 1024
+                                if domain is Domain.SERVICE_ENTITLEMENTS
+                                else 60_000
                                 if domain
                                 in (
                                     Domain.CATALOG_SETTING,

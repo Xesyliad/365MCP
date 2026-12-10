@@ -54,3 +54,8 @@ sharing, site or OneDrive overrides, or runtime enforcement.
 
 See the [workload matrix and acceptance gates](docs/workload-design.md) and the
 [architecture](ARCHITECTURE.md).
+
+The combined SharePoint, OneDrive and licensing pilot passed live collection
+and cleanup on `592ec39`. One approval granted exactly two roles. Both
+targets finished, retaining six subscription records and one settings record.
+Independent SharePoint admin center corroboration remains pending.

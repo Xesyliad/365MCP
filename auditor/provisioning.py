@@ -281,6 +281,16 @@ class MicrosoftOperations:
         record = journal.get(tenant, session)
         if not record:
             return True
+        exchange = record.get("exchange")
+        if exchange and (
+            exchange.get("state") != "cleaned"
+            or exchange.get("membership_absent") is not True
+            or exchange.get("reference_absent") is not True
+        ):
+            record["state"] = "cleanup_pending"
+            record.setdefault("cleanup_started_at", datetime.now(UTC).isoformat())
+            journal.put(tenant, session, record)
+            return False
         if record["state"] == "cleaned":
             return True
         record["state"] = "cleanup_pending"

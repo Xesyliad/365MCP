@@ -27,6 +27,7 @@ from auditor.assessment import (
 from auditor.build_info import build_revision
 from auditor.config import CertificateToken, Tenant
 from auditor.correlation import correlate_device as correlate_device_evidence
+from auditor.exchange_pilot import review_manifest as exchange_review_manifest
 from auditor.graph import Graph
 from auditor.history import (
     History,
@@ -400,6 +401,7 @@ def create_app(
             "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "history_enabled": history is not None,
             "profile_orchestration_enabled": orchestrator is not None,
+            "exchange_pilot_review": exchange_review_manifest(),
             "selectable_audit_workloads": list(SELECTABLE_WORKLOADS)
             if orchestrator is not None
             else [],

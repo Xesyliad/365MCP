@@ -92,3 +92,7 @@ unapproved cmdlets and mismatched IDs, and prove post-cleanup denial.
 Readiness or cleanup failures close the live lease and retain reconciliation
 state. Exchange and Defender for Office 365 configuration adapters remain in
 design.
+
+See the [Exchange pilot scope and release gates](exchange-pilot.md) for the
+staged worker, exact proposed permissions, and the production authorization
+and reconciliation blockers.
