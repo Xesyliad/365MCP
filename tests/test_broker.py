@@ -190,3 +190,55 @@ def test_persisted_timing_is_exposed_only_within_tenant_scope(tmp_path, monkeypa
             ).status_code == 404
 
     asyncio.run(run())
+
+
+def test_profile_has_one_explicit_browser_approval_without_writes(tmp_path):
+    from auditor.profiles import profile_domains
+    from auditor.provisioning import ELEVATED_SCOPES, Journal, plan
+
+    calls = []
+
+    class Microsoft:
+        def initiate_auth_code_flow(self, scopes, **kwargs):
+            calls.append(set(scopes))
+            return {
+                "state": "synthetic-profile-state",
+                "auth_uri": f"https://login.microsoftonline.com/{TENANT}/oauth2/v2.0/authorize",
+            }
+
+    async def run():
+        journal = Journal(tmp_path / "journal.sqlite")
+        app = create_broker(
+            REGISTRATION, KEY, lambda tenant: Microsoft(), journal=journal
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="https://audit.example.invalid",
+            headers={"Authorization": f"Bearer {KEY}"},
+        ) as client:
+            endpoint = f"/internal/{TENANT}/sessions"
+            response = await client.post(
+                endpoint, json={"audit_profile": "comprehensive"}
+            )
+            assert response.status_code == 201
+            started = response.json()
+            assert started["state"] == "awaiting_approval"
+            assert not started["live_audit_authorized"]
+            assert started["permission_plan"] == plan(profile_domains("comprehensive"))
+            launch = started["authorization_url"]
+            preview = await client.get(launch)
+            assert preview.status_code == 200
+            assert all(
+                row["permission"] in preview.text for row in started["permission_plan"]
+            )
+            assert calls == []
+            redirect = await client.post(launch)
+            assert redirect.status_code == 303
+            assert calls == [set(ELEVATED_SCOPES)]
+            assert (await client.post(launch)).status_code == 404
+            assert not (await client.get(f"{endpoint}/{started['session_id']}")).json()[
+                "live_audit_authorized"
+            ]
+            assert journal.get(TENANT, UUID(started["session_id"])) is None
+
+    asyncio.run(run())

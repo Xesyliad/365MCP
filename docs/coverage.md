@@ -75,3 +75,14 @@ The optional separate Microsoft sign-in broker now supports interactive Microsof
 Interactive deployments now gate live collection on broker-authorized tenant sessions, provide explicit browser approval for the selected read-only collector permissions, and track temporary application and service principal cleanup in a durable journal. A lost Graph creation response remains an explicit manual reconciliation case. Provisioning and destructive cleanup are exercised with synthetic Microsoft responses until separately authorised for a live tenant. The transport remains scoped to one configured tenant per deployment.
 
 Interactive session readiness now checks temporary application token claims and probes a selected approved collector per permission where possible. Claims-only scope and bounded retry exhaustion are explicit. At least one approved read-only probe per provider must succeed. Readiness verifies fresh post-grant Entra acquisition and permits bounded 330-second timestamp backdating. Collection and readiness reports retain sanitized Graph error codes and request IDs. End-to-end propagation behaviour requires a fresh authorized live integration test.
+
+### Profile audits
+
+The comprehensive profile collects Entra configuration, Intune policies and
+device posture, Defender endpoints and exposures, and Secure Score history and
+control profiles. The orchestrator discovers policy settings and assignments,
+Intune catalog definitions, and Secure Score detail from returned IDs. Defender
+collection starts with tenant device/software vulnerability relationships and
+requests metadata only for distinct observed CVEs. Recommendation evidence
+includes the provider's recommendation name. Profile and snapshot limits are
+documented in [MCP workflows](mcp.md#comprehensive-session-audit).

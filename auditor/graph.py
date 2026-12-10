@@ -825,6 +825,8 @@ def retry_delay(value: str) -> float | None:
 def valid_record_id(domain: Domain, identifier: object) -> bool:
     if not isinstance(identifier, str):
         return False
+    if domain is Domain.VULNERABILITY_DETAIL:
+        return bool(re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,19}", identifier))
     if domain is Domain.SOFTWARE:
         # Opaque provider ID, used only as evidence and for local equality.
         return 0 < len(identifier) <= 512 and all(

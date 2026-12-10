@@ -78,3 +78,12 @@ Defender for Endpoint calls use the global host `api.security.microsoft.com` and
 `defender.antivirus_health` reads the documented Defender for Endpoint `GET /api/deviceavinfo` endpoint using the existing WindowsDefenderATP `Machine.Read.All` application permission and Defender audience. It exposes selected AV mode, version, freshness and scan metadata. `secure_score.detail` uses the existing Graph `SecurityEvents.Read.All` permission. No additional collect-only grants are needed. [Defender AV health export](https://learn.microsoft.com/en-us/defender-endpoint/api/device-health-export-antivirus-health-report-api) · [Secure Score endpoints](https://learn.microsoft.com/en-us/graph/api/resources/security-api-overview?view=graph-rest-1.0)
 
 `plan_audit` resolves selected collector permissions using the existing Graph `Application.Read.All` grant to read the fixed Graph and WindowsDefenderATP resource service principals. It returns enabled application-role GUIDs and marks unresolved entries. It performs no grants. See [ADR 0003](adr/0003-ephemeral-audits.md) for bootstrap permissions and administrator role requirements that apply to the future provisioning service.
+
+### Consolidated profile approval
+
+Profile planning deduplicates roles by provider and permission across all
+approved root and dependent collectors. Defender CVE metadata uses the same
+Defender for Endpoint `Vulnerability.Read.All` app role as tenant machine
+vulnerability relationships. The browser displays the plan before Microsoft
+sign-in and explicit provisioning approval. Profile execution requires the
+broker lease's exact approved collector set.

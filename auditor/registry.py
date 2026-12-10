@@ -75,6 +75,7 @@ class Domain(StrEnum):
     ENTRA_DEVICES = "entra.devices"
     MANAGED_DEVICES = "intune.managed_devices"
     ENDPOINT_MACHINES = "defender.endpoint_machines"
+    VULNERABILITY_DETAIL = "defender.vulnerability_detail"
     VULNERABILITIES = "defender.vulnerabilities"
     DEVICE_VULNERABILITIES = "defender.device_vulnerabilities"
     SOFTWARE = "defender.software"
@@ -210,6 +211,18 @@ REGISTRY = {
         "exposure_reported",
         vulnerability_management=True,
     ),
+    Domain.VULNERABILITY_DETAIL: Collector(
+        "/api/vulnerabilities/{object}",
+        "Vulnerability.Read.All",
+        "name severity cvssV3 cvssVector epss exposedMachines publishedOn updatedOn firstDetected "
+        "publicExploit exploitVerified exploitInKit cveSupportability status",
+        mode="object",
+        object_requires_uuid=False,
+        provider=Provider.ENDPOINT,
+        workload_name="Defender Vulnerability Management",
+        evidence_category="exposure_reported",
+        limitation="Targeted vulnerability metadata for a documented CVE identifier.",
+    ),
     Domain.DEVICE_VULNERABILITIES: endpoint(
         "vulnerabilities/machinesVulnerabilities",
         "Vulnerability.Read.All",
@@ -227,7 +240,7 @@ REGISTRY = {
     Domain.RECOMMENDATIONS: endpoint(
         "recommendations",
         "SecurityRecommendation.Read.All",
-        "productName vendor recommendationCategory subCategory recommendedVersion severityScore "
+        "recommendationName productName vendor recommendationCategory subCategory recommendedVersion severityScore "
         "remediationType status totalMachineCount exposedMachinesCount configScoreImpact exposureImpact",
         "provider_recommendation",
         vulnerability_management=True,

@@ -28,7 +28,7 @@ from auditor.build_info import build_revision
 from auditor.config import CertificateToken, Tenant
 from auditor.correlation import correlate_device as correlate_device_evidence
 from auditor.graph import Graph
-from auditor.history import History
+from auditor.history import History, aggregate_snapshot
 from auditor.history import compare as compare_history
 from auditor.jobs import (
     MAX_JOB_PAGES,
@@ -39,7 +39,10 @@ from auditor.jobs import (
     JobTarget,
 )
 from auditor.lease import AuditLease
+from auditor.orchestration import MAX_PAGES as PROFILE_MAX_PAGES
+from auditor.orchestration import AuditOrchestrator
 from auditor.planning import permission_manifest
+from auditor.profiles import AuditProfile, profile_domains
 from auditor.provisioning import plan as catalogue_plan
 from auditor.references import (
     ObjectID,
@@ -239,6 +242,9 @@ def create_app(
     if interactive and not broker_key:
         raise ValueError("Interactive mode requires the broker")
     legacy_jobs = AuditJobs(graph, tenant.job_retention_seconds) if graph else None
+    orchestrator = (
+        AuditOrchestrator(history) if interactive and history is not None else None
+    )
     session_jobs = {}
     live_context = ContextVar("live_audit_graph", default=None)
 
@@ -327,6 +333,7 @@ def create_app(
             "permission_status": "verified_by_collection",
             "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "history_enabled": history is not None,
+            "profile_orchestration_enabled": orchestrator is not None,
             "audit_lifecycle": {
                 "tool": "manage_audit_session" if broker_key is not None else None,
                 "interactive_sign_in": "configured"
@@ -626,6 +633,15 @@ def create_app(
             await authorize_live(tenant_id, session_id)
         if interactive and targets:
             await jobs.graph.check(tenant_id, [target.domain for target in targets])
+        if orchestrator is not None and session_id is not None:
+            profile_started = (
+                session_id in orchestrator.tasks
+                or await asyncio.to_thread(
+                    history.path(tenant_id, session_id, checkpoint=True).exists
+                )
+            )
+            if profile_started:
+                raise ValueError("This session is reserved for its profile audit")
         if action == "start":
             if targets is None or job_id is not None:
                 raise ValueError("Starting a job requires targets and no job ID")
@@ -690,6 +706,7 @@ def create_app(
             domains: Annotated[list[Domain], Field(min_length=1, max_length=32)]
             | None = None,
             session_id: UUID | None = None,
+            audit_profile: AuditProfile | None = None,
         ) -> dict[str, JsonValue]:
             """Start or manage a Microsoft sign-in session. Identity verification alone grants no live audit access."""
             authorize(tenant_id)
@@ -702,6 +719,25 @@ def create_app(
                 url = f"{url}/{session_id}"
             if (action == "approve") != (domains is not None):
                 raise ValueError("Only approve accepts collector domains")
+            if audit_profile is not None and (
+                action != "start" or orchestrator is None
+            ):
+                raise ValueError(
+                    "An audit profile requires start and encrypted history"
+                )
+            if (
+                action in {"cancel", "finish"}
+                and orchestrator
+                and (
+                    session_id in orchestrator.tasks
+                    or await asyncio.to_thread(
+                        history.path(tenant_id, session_id, checkpoint=True).exists
+                    )
+                )
+            ):
+                raise ValueError(
+                    "Use orchestrate_audit cancel to seal partial evidence before cleanup"
+                )
             if action in {"approve", "reconcile"}:
                 if not interactive:
                     raise ValueError(
@@ -723,24 +759,64 @@ def create_app(
                         method,
                         url,
                         headers={"Authorization": f"Bearer {broker_key}"},
-                        json={"domains": domains} if domains is not None else None,
+                        json=(
+                            {"domains": domains}
+                            if domains is not None
+                            else {"audit_profile": audit_profile}
+                            if audit_profile
+                            else None
+                        ),
                     )
                     response.raise_for_status()
                     return response.json()
             except (httpx.HTTPError, ValueError):
                 raise ValueError("Broker or sign-in session unavailable") from None
 
+    async def orchestrate_audit(
+        tenant_id: UUID,
+        session_id: UUID,
+        action: Literal["start", "status", "resume", "cancel"],
+        audit_profile: AuditProfile | None = None,
+    ) -> dict[str, JsonValue]:
+        """Run a profile with server-managed stages, retries, encrypted checkpoints and cleanup."""
+        authorize(tenant_id)
+        if orchestrator is None:
+            raise ValueError(
+                "Interactive profile orchestration requires encrypted history"
+            )
+        if (action == "start") != (audit_profile is not None):
+            raise ValueError("Only start requires an audit profile")
+        lease = leased_jobs(tenant_id, session_id).graph
+        if action == "start":
+            if leased_jobs(tenant_id, session_id).jobs:
+                raise ValueError("The session already owns an explicit audit job")
+            return await orchestrator.start(lease, audit_profile)
+        return await orchestrator.status(
+            lease, resume=action == "resume", cancel=action == "cancel"
+        )
+
+    if orchestrator is not None:
+        mcp.tool()(orchestrate_audit)
+
     @mcp.tool()
     async def plan_audit(
         tenant_id: UUID,
-        domains: Annotated[list[Domain], Field(min_length=1, max_length=32)],
+        domains: Annotated[list[Domain], Field(min_length=1, max_length=32)]
+        | None = None,
+        audit_profile: AuditProfile | None = None,
     ) -> dict[str, JsonValue]:
-        """Resolve the read-only application permission manifest for selected collectors."""
+        """Resolve one read-only permission manifest for explicit collectors or a workload profile."""
         authorize(tenant_id)
+        if (domains is None) == (audit_profile is None):
+            raise ValueError("Provide domains or an audit profile")
+        if audit_profile:
+            domains = profile_domains(audit_profile)
         if interactive:
             return {
                 "tenant_id": str(tenant_id),
                 "manifest_version": "2.0",
+                "audit_profile": audit_profile,
+                "domains": domains,
                 "permissions": catalogue_plan(domains),
                 "approval_state": "planning_only",
                 "application_role_resolution": "performed_by_broker_before_writes",
@@ -750,12 +826,15 @@ def create_app(
     @mcp.tool()
     async def audit_history(
         tenant_id: UUID,
-        action: Literal["seal", "list", "metadata", "page", "compare", "delete"],
+        action: Literal[
+            "seal", "list", "metadata", "page", "bulk", "aggregate", "compare", "delete"
+        ],
         snapshot_id: UUID | None = None,
         job_id: UUID | None = None,
         other_snapshot_id: UUID | None = None,
-        page_index: Annotated[int, Field(ge=0, lt=MAX_JOB_PAGES)] | None = None,
+        page_index: Annotated[int, Field(ge=0, lt=PROFILE_MAX_PAGES)] | None = None,
         session_id: UUID | None = None,
+        page_limit: Annotated[int, Field(ge=1, le=8)] = 4,
     ) -> dict[str, JsonValue]:
         """Seal, compare, retrieve or delete tenant-scoped encrypted job snapshots."""
         authorize(tenant_id)
@@ -801,7 +880,24 @@ def create_app(
                 "other_snapshot_id": str(other_snapshot_id),
                 "targets": compare_history(snapshot, other),
             }
+        if action == "aggregate":
+            return {"snapshot_id": str(snapshot_id), **aggregate_snapshot(snapshot)}
         pages = snapshot.pop("pages")
+        if action == "bulk":
+            start_at = page_index or 0
+            end_at = min(len(pages), start_at + page_limit)
+            while (
+                end_at > start_at + 1
+                and len(json.dumps(pages[start_at:end_at]).encode()) > 350_000
+            ):
+                end_at -= 1
+            return {
+                "snapshot_id": str(snapshot_id),
+                "page_index": start_at,
+                "pages": pages[start_at:end_at],
+                "next_page_index": end_at if end_at < len(pages) else None,
+            }
+
         if action == "page":
             if page_index is None or page_index >= len(pages):
                 raise ValueError("Snapshot page is not available")

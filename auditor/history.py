@@ -23,14 +23,18 @@ class History:
         self.retention_days = retention_days
         self.lock = Lock()
 
-    def path(self, tenant: UUID, snapshot: UUID) -> Path:
-        return self.root / str(tenant) / f"{snapshot}.snapshot"
+    def path(self, tenant: UUID, snapshot: UUID, *, checkpoint=False) -> Path:
+        return (
+            self.root
+            / str(tenant)
+            / f"{snapshot}.{'checkpoint' if checkpoint else 'snapshot'}"
+        )
 
-    def records(self, tenant: UUID):
+    def records(self, tenant: UUID, *, checkpoint=False):
         directory = self.root / str(tenant)
         cutoff = datetime.now(UTC) - timedelta(days=self.retention_days)
         paths = []
-        for path in directory.glob("*.snapshot"):
+        for path in directory.glob("*.checkpoint" if checkpoint else "*.snapshot"):
             if datetime.fromtimestamp(path.stat().st_mtime, UTC) < cutoff:
                 path.unlink()
             else:
@@ -51,7 +55,10 @@ class History:
             "freshness": "historical",
             "access_mode": getattr(job, "access_mode", "legacy_tenant"),
             "cleanup": getattr(job, "cleanup", None),
-            "targets": [target.model_dump(mode="json") for target in job.targets],
+            "targets": [
+                target if isinstance(target, dict) else target.model_dump(mode="json")
+                for target in job.targets
+            ],
             "profile": job.profile,
             "failures": job.failures,
             "pages": [
@@ -65,6 +72,12 @@ class History:
                 for index, result in zip(job.result_targets, job.results, strict=True)
             ],
         }
+        self.write(tenant, identifier, record)
+
+    def save_checkpoint(self, tenant, identifier, record):
+        self.write(tenant, identifier, record, checkpoint=True)
+
+    def write(self, tenant, identifier, record, *, checkpoint=False):
         payload = json.dumps(
             record, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
@@ -72,15 +85,21 @@ class History:
             raise ValueError("Snapshot size limit reached")
         nonce = os.urandom(12)
         encrypted = nonce + self.cipher.encrypt(
-            nonce, payload, tenant.bytes + identifier.bytes
+            nonce,
+            payload,
+            tenant.bytes + identifier.bytes + (b"checkpoint" if checkpoint else b""),
         )
         with self.lock:
-            path = self.path(tenant, identifier)
-            if path.exists():
+            path = self.path(tenant, identifier, checkpoint=checkpoint)
+            if path.exists() and not checkpoint:
                 return
-            paths = self.records(tenant)
+            paths = [
+                item
+                for item in self.records(tenant, checkpoint=checkpoint)
+                if item != path
+            ]
             if (
-                len(paths) >= MAX_SNAPSHOTS
+                len(paths) >= (MAX_SNAPSHOTS + 4 if checkpoint else MAX_SNAPSHOTS)
                 or sum(item.stat().st_size for item in paths) + len(encrypted) > QUOTA
             ):
                 raise ValueError("Tenant snapshot quota reached")
@@ -107,10 +126,10 @@ class History:
         with self.lock:
             return sorted(path.stem for path in self.records(tenant))
 
-    def load(self, tenant: UUID, identifier: UUID):
+    def load(self, tenant: UUID, identifier: UUID, *, checkpoint=False):
         with self.lock:
-            path = self.path(tenant, identifier)
-            if path not in self.records(tenant):
+            path = self.path(tenant, identifier, checkpoint=checkpoint)
+            if path not in self.records(tenant, checkpoint=checkpoint):
                 raise ValueError("Snapshot unavailable or expired")
             try:
                 with path.open("rb") as stream:
@@ -118,7 +137,11 @@ class History:
                 if len(encrypted) > MAX_BYTES + 28:
                     raise ValueError("Snapshot integrity verification failed")
                 payload = self.cipher.decrypt(
-                    encrypted[:12], encrypted[12:], tenant.bytes + identifier.bytes
+                    encrypted[:12],
+                    encrypted[12:],
+                    tenant.bytes
+                    + identifier.bytes
+                    + (b"checkpoint" if checkpoint else b""),
                 )
                 return json.loads(payload) | {
                     "sha256": hashlib.sha256(payload).hexdigest()
@@ -126,9 +149,9 @@ class History:
             except (InvalidTag, OSError, ValueError):
                 raise ValueError("Snapshot integrity verification failed") from None
 
-    def delete(self, tenant: UUID, identifier: UUID):
+    def delete(self, tenant: UUID, identifier: UUID, *, checkpoint=False):
         with self.lock:
-            self.path(tenant, identifier).unlink(missing_ok=True)
+            self.path(tenant, identifier, checkpoint=checkpoint).unlink(missing_ok=True)
 
 
 def comparable_targets(snapshot):
@@ -203,3 +226,31 @@ def compare(first, second):
             }
         )
     return targets
+
+
+def aggregate_snapshot(snapshot):
+    """Summarize retained evidence without treating incomplete inventory as absence."""
+    counts = {}
+    cves = set()
+    devices = set()
+    for page in snapshot["pages"]:
+        collection = page["collection"]
+        domain = collection["domain"]
+        summary = counts.setdefault(domain, {"pages": 0, "observed_records": 0})
+        summary["pages"] += 1
+        summary["observed_records"] += len(collection["evidence"])
+        if domain == "defender.device_vulnerabilities":
+            for row in collection["evidence"]:
+                values = row["configured"]
+                if isinstance(values.get("cveId"), str):
+                    cves.add(values["cveId"])
+                if isinstance(values.get("machineId"), str):
+                    devices.add(values["machineId"])
+    return {
+        "freshness": "historical",
+        "domains": counts,
+        "observed_distinct_cves": len(cves),
+        "observed_devices_with_exposures": len(devices),
+        "limitations": snapshot["failures"][:20],
+        "limitation_count": len(snapshot["failures"]),
+    }

@@ -32,6 +32,7 @@ from starlette.routing import Route
 
 from auditor.build_info import build_revision
 from auditor.config import DirectSession
+from auditor.profiles import profile_domains
 from auditor.provisioning import ELEVATED_SCOPES, Journal, MicrosoftOperations, plan
 from auditor.readiness import TokenTimingSession, application_token, wait_for_readiness
 from auditor.registry import Provider
@@ -217,13 +218,46 @@ def create_broker(
                 return JSONResponse(
                     {"error": "capacity"}, status_code=429, headers=HEADERS
                 )
+            options = bytearray()
+            async for chunk in request.stream():
+                options.extend(chunk)
+                if len(options) > 1024:
+                    return JSONResponse(
+                        {"error": "plan_too_large"}, status_code=413, headers=HEADERS
+                    )
+            permissions = None
+            if options:
+                try:
+                    body = json.loads(options)
+                    if not isinstance(body, dict) or set(body) != {"audit_profile"}:
+                        raise ValueError("Invalid audit profile")
+                    permissions = plan(profile_domains(body["audit_profile"]))
+                except (ValueError, TypeError, KeyError):
+                    return JSONResponse(
+                        {"error": "invalid_audit_profile"},
+                        status_code=400,
+                        headers=HEADERS,
+                    )
+                if not journal:
+                    return JSONResponse(
+                        {"error": "provisioning_disabled"},
+                        status_code=409,
+                        headers=HEADERS,
+                    )
             identifier = uuid4()
             launch = secrets.token_urlsafe(32)
             session = Session(tenant, launch, time.monotonic() + TTL)
+            if permissions is not None:
+                session.purpose = "provision"
+                session.status = "awaiting_approval"
+                session.permissions = permissions
             sessions[identifier] = session
             return JSONResponse(
                 result(session, identifier)
-                | {"authorization_url": f"{origin}/oauth/start/{identifier}/{launch}"},
+                | {
+                    "permission_plan": permissions,
+                    "authorization_url": f"{origin}/oauth/start/{identifier}/{launch}",
+                },
                 status_code=201,
                 headers=HEADERS,
             )
@@ -391,13 +425,29 @@ def create_broker(
                 f"<li>{html.escape(str(item['provider']))}: {html.escape(item['permission'])}</li>"
                 for item in session.permissions or []
             )
+            collector_list = ""
+            if session.permissions:
+                fields = sorted(
+                    {
+                        domain
+                        for permission in session.permissions
+                        for domain in permission["domains"]
+                    }
+                )
+                collector_list = (
+                    "<h2>Approved collectors</h2><ul>"
+                    + "".join(
+                        f"<li>{html.escape(str(domain))}</li>" for domain in fields
+                    )
+                    + "</ul>"
+                )
             purpose = {
                 "identity": "Verify your Microsoft identity.",
                 "provision": "Approve creation and eventual deletion of one temporary audit application with the listed permissions.",
                 "cleanup": "Approve cleanup of the temporary application recorded for this session.",
             }[session.purpose]
             return HTMLResponse(
-                f"<h1>365MCP Microsoft sign-in</h1><p>{purpose}</p><ul>{entries}</ul>"
+                f"<h1>365MCP Microsoft sign-in</h1><p>{purpose}</p><ul>{entries}</ul>{collector_list}"
                 '<form method="post"><button type="submit">Continue to Microsoft</button></form>',
                 headers=HEADERS
                 | {

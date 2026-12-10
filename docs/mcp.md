@@ -115,3 +115,41 @@ The broker attempts a bounded call to an approved unparented collector for each 
 Each readiness retry uses an empty MSAL token cache. The response must be marked `identity_provider` and have an observed Entra token POST that started after Graph verified the temporary role assignments. The broker allows at most 330 seconds of `iat` backdating relative to the later of its application creation reference and the observed token request start. This accounts for the approximately 300 seconds measured on fresh Entra tokens while rejecting older tokens or cache results during readiness. Expiry, any reported `nbf`, exact application and permission checks, and the live resource authorization probe remain separate gates. Successful status includes `token_timing_by_provider` with `timestamp_tolerance_applied`. Missing roles or a generic early authorization denial can be retried with backoff for up to 90 seconds overall. Known permanent denial, mismatched token identity, unexpected roles, or exhausted retries close the temporary lease and trigger cleanup. A final attempt still reporting a generic denial is recorded as retry exhaustion rather than proof of propagation. No permission is added by the readiness workflow.
 
 `discover_tenant.build_revisions` reports the running auditor and broker source revisions. Timestamp-related `permission_readiness` failures include `token_timing` with the local application creation reference, `iat`, `nbf`, `exp`, broker validation time, time differences, MSAL token source, and the direct token endpoint's HTTP Date when available. These values are numeric diagnostics and contain neither tokens nor claims payloads. The creation reference is the broker's timestamp at the start of provisioning. Historical requests made before this instrumentation cannot recover those values.
+
+## Comprehensive session audit
+
+Use an interactive deployment with encrypted history enabled. The available
+`audit_profile` values are `entra`, `intune`, `defender`, `secure_score`, and
+`comprehensive`. The comprehensive profile combines the four workloads and
+consolidates provider permissions across root collectors and dependent targets.
+
+1. Call `plan_audit` with `tenant_id` and `audit_profile="comprehensive"` to review
+   the collector list and consolidated permission manifest.
+2. Call `manage_audit_session` with the same tenant and profile and
+   `action="start"`. Open the returned browser URL, review the exact permissions,
+   explicitly continue, and complete Microsoft sign-in and any required consent.
+   The broker checks the tenant, identity and delegated provisioning authority
+   before creating the temporary application. The standalone identity-only flow
+   remains available by omitting the profile.
+3. Poll `manage_audit_session` with `action="status"` and the returned session ID.
+   Once live audit is authorised, call `orchestrate_audit` with `action="start"`,
+   the session ID and the same profile. The server follows pagination, resolves
+   supported dependent targets, and backs off on transient upstream failures.
+4. Poll `orchestrate_audit` with `action="status"`. When a snapshot ID appears,
+   evidence is sealed and the server requests application cleanup. Check
+   `manage_audit_session` status for verified broker cleanup. Use
+   `orchestrate_audit` with `action="cancel"` to seal partial evidence and request
+   cleanup, or `action="resume"` when status reports an interrupted audit can
+   resume. Recovery after an auditor restart requires the original broker lease.
+   When the lease is unavailable, recovery seals the retained partial evidence.
+5. Use `audit_history` with `action="aggregate"`, `"bulk"`, or `"compare"` and
+   the snapshot ID. Bulk retrieval returns up to eight pages and a next index.
+   History access uses the tenant's MCP authorisation and needs no Microsoft
+   sign-in. Treat counts as observations within the retained evidence and review
+   the snapshot's limitations before drawing completeness conclusions.
+
+Each audit is bounded by the live lease and a 20-minute collection window,
+768 discovered targets, 1,024 retained pages, 80 pages per target, and 16 MiB of
+projected evidence. Dependent expansion retains up to 120 CVE metadata targets,
+240 Intune setting definitions, and 30 Secure Score details. Profile audits run
+one at a time per auditor deployment. Checkpoints and sealed evidence are encrypted.
