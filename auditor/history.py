@@ -62,6 +62,7 @@ class History:
                 for target in job.targets
             ],
             "profile": job.profile,
+            "workloads": getattr(job, "workloads", None),
             "coverage": getattr(job, "coverage", None),
             "termination": getattr(job, "termination", None),
             "broker_application_id": getattr(job, "broker_application_id", None),
@@ -273,6 +274,11 @@ def filtered_pages(pages, domain=None, search=None):
 def snapshot_findings(snapshot):
     """Report observed conditions with stable references and explicit scope."""
     rules = {
+        "sharepoint.tenant_settings": (
+            "SPO-ANONYMOUS-SHARING-CONFIGURED@1",
+            "sharingCapability",
+            "externalUserAndGuestSharing",
+        ),
         "entra.conditional_access": (
             "CA-REPORT-ONLY@1",
             "state",
@@ -305,6 +311,13 @@ def snapshot_findings(snapshot):
                     and values.get(field) == expected
                 ):
                     checks.append(rule)
+            if (
+                domain == "sharepoint.tenant_settings"
+                and "isLegacyAuthProtocolsEnabled"
+                not in row.get("truncated_fields", [])
+                and values.get("isLegacyAuthProtocolsEnabled") is True
+            ):
+                checks.append("SPO-LEGACY-AUTH-CONFIGURED@1")
             if domain in {"entra.applications", "entra.service_principals"}:
                 for field in ("passwordCredentials", "keyCredentials"):
                     for credential in values.get(field) or []:
@@ -324,7 +337,11 @@ def snapshot_findings(snapshot):
                 yield {
                     "control_id": control,
                     "confidence": "observed_property",
-                    "applicability": "observed_object_only",
+                    "applicability": (
+                        "tenant_configured_policy"
+                        if domain == "sharepoint.tenant_settings"
+                        else "observed_object_only"
+                    ),
                     "coverage_limitations": [
                         "Retained evidence only. Effective enforcement and tenant-wide coverage require corroboration."
                     ],

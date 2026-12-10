@@ -22,6 +22,7 @@ class Provider(StrEnum):
 
 
 class Domain(StrEnum):
+    SHAREPOINT_SETTINGS = "sharepoint.tenant_settings"
     CONDITIONAL_ACCESS = "entra.conditional_access"
     NAMED_LOCATIONS = "entra.named_locations"
     AUTH_STRENGTHS = "entra.authentication_strengths"
@@ -196,6 +197,18 @@ def endpoint(path, permission, fields, category, *, vulnerability_management=Fal
 
 
 REGISTRY = {
+    Domain.SHAREPOINT_SETTINGS: entra(
+        "admin/sharepoint/settings",
+        "SharePointTenantSettings.Read.All",
+        "sharingCapability sharingDomainRestrictionMode sharingAllowedDomainList sharingBlockedDomainList "
+        "isLegacyAuthProtocolsEnabled isRequireAcceptingUserToMatchInvitedUserEnabled "
+        "isResharingByExternalUsersEnabled idleSessionSignOut "
+        "isUnmanagedSyncAppForTenantRestricted allowedDomainGuidsForSyncApp "
+        "isSiteCreationEnabled deletedUserPersonalSiteRetentionPeriodInDays",
+        mode="singleton",
+        workload_name="SharePoint Online and OneDrive",
+        limitation="Tenant configuration only. Requires a provisioned SharePoint Online service. Per-site settings, actual sharing and runtime enforcement are outside this evidence.",
+    ),
     Domain.ENDPOINT_MACHINES: endpoint(
         "machines",
         "Machine.Read.All",

@@ -240,9 +240,16 @@ def create_broker(
             if options:
                 try:
                     body = json.loads(options)
-                    if not isinstance(body, dict) or set(body) != {"audit_profile"}:
-                        raise ValueError("Invalid audit profile")
-                    permissions = plan(profile_domains(body["audit_profile"]))
+                    if not isinstance(body, dict) or set(body) not in (
+                        {"audit_profile"},
+                        {"workloads"},
+                    ):
+                        raise ValueError("Invalid audit scope")
+                    permissions = plan(
+                        profile_domains(
+                            body.get("audit_profile"), body.get("workloads")
+                        )
+                    )
                 except (ValueError, TypeError, KeyError):
                     return JSONResponse(
                         {"error": "invalid_audit_profile"},

@@ -336,3 +336,40 @@ def test_public_approval_tracks_safe_diagnostics_and_canonicalizes_referral(
 
     with caplog.at_level("INFO", logger="uvicorn.error"):
         asyncio.run(run())
+
+
+def test_broker_starts_one_explicit_workload_approval_without_writes(tmp_path):
+    from auditor.provisioning import Journal
+
+    journal = Journal(tmp_path / "journal.sqlite")
+    broker = create_broker(REGISTRATION, KEY, lambda _: None, journal=journal)
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=broker),
+            base_url="https://audit.example.invalid",
+            headers={"Authorization": f"Bearer {KEY}"},
+        ) as browser:
+            root = f"/internal/{TENANT}/sessions"
+            assert (
+                await browser.post(root, json={"workloads": ["exchange"]})
+            ).status_code == 400
+            response = await browser.post(
+                root, json={"workloads": ["sharepoint_onedrive"]}
+            )
+            assert response.status_code == 201
+            started = response.json()
+            assert started["state"] == "awaiting_approval"
+            assert started["live_audit_authorized"] is False
+            assert started["approved_domains"] == ["sharepoint.tenant_settings"]
+            assert [p["permission"] for p in started["permission_plan"]] == [
+                "SharePointTenantSettings.Read.All"
+            ]
+            approval = await browser.get(started["authorization_url"])
+            assert approval.status_code == 200
+            assert "SharePointTenantSettings.Read.All" in approval.text
+            assert journal.get(TENANT, UUID(started["session_id"])) is None
+            closed = await browser.delete(f"{root}/{started['session_id']}")
+            assert closed.json()["state"] == "cancelled"
+
+    asyncio.run(run())

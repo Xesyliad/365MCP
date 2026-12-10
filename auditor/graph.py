@@ -603,6 +603,16 @@ class Graph:
                             if collector.mode == "list"
                             else [page]
                         )
+                        if domain is Domain.SHAREPOINT_SETTINGS:
+                            settings = page.get("value", page)
+                            if not isinstance(settings, dict) or not any(
+                                settings.get(field) is not None
+                                for field in collector.fields.split()
+                            ):
+                                raise GraphFailure(
+                                    "sharepoint_settings_unavailable", request_id
+                                )
+                            rows = [settings]
                         if domain is Domain.HUNTING_SENSORS:
                             rows = page.get("results")
                             if isinstance(rows, list):

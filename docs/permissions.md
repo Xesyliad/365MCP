@@ -100,3 +100,15 @@ schedules and rules, and group read access for transitive membership.
 The existing broker delegated provisioning scopes are unchanged. Review
 `plan_audit` for the exact live manifest. PIM and authentication reporting
 depend on tenant entitlement.
+
+## Phase 3 opt-in scope
+
+| Collector | Read route | Application permission |
+| --- | --- | --- |
+| `sharepoint.tenant_settings` | `GET /v1.0/admin/sharepoint/settings` | Microsoft Graph `SharePointTenantSettings.Read.All`. [Microsoft Learn](https://learn.microsoft.com/en-us/graph/api/sharepointsettings-get?view=graph-rest-1.0) |
+
+SharePoint Online and OneDrive tenant settings share the role and one collector.
+The named `comprehensive` profile keeps its accepted 21-role manifest.
+Explicit workload selection expands dependencies and deduplicates application
+roles. Planning exposes entitlement notes and requests no license-discovery
+role. No site, drive, file or mailbox permissions are included.

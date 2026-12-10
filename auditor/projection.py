@@ -12,6 +12,7 @@ MAX_TEXT = 2048
 MAX_FIELDS_BYTES = 12_000
 
 NESTED_FIELDS = {
+    "idleSessionSignOut": "isEnabled warnAfterInSeconds signOutAfterInSeconds",
     "conditions": "users applications userRiskLevels signInRiskLevels servicePrincipalRiskLevels platforms locations devices clientAppTypes authenticationFlows clientApplications insiderRisk",
     "users": "includeUsers excludeUsers includeGroups excludeGroups includeRoles excludeRoles includeGuestsOrExternalUsers excludeGuestsOrExternalUsers",
     "includeGuestsOrExternalUsers": "guestOrExternalUserTypes externalTenants",

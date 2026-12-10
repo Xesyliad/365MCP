@@ -237,3 +237,15 @@ to a restricted identity projection, marked as partial. A delegated grant
 finding can identify the broker by matching the registered application ID and
 client service principal object ID from retained evidence. The privileged grant
 remains a finding.
+
+## Phase 3 pilot
+
+Use `audit_profile="sharepoint_onedrive"` for the standalone tenant settings
+audit. Alternatively use `workloads=["sharepoint_onedrive"]` in `plan_audit`,
+`manage_audit_session` start and `orchestrate_audit` start. Use the same
+selection across those calls. Workload selection can combine supported
+workloads in one manifest. The named comprehensive profile retains its Phase 2
+scope. Plans list entitlement and service availability requirements. Successful
+readiness verifies the approved configuration endpoint, while tenant and user
+license status remains unverified. The [workload matrix](workload-design.md)
+documents this pilot and acceptance criteria for later providers.

@@ -1,12 +1,32 @@
 """Versioned, explicitly approved scopes for workload audits."""
 
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import Field
 
 from auditor.registry import Domain
 
-AuditProfile = Literal["entra", "intune", "defender", "secure_score", "comprehensive"]
+Workload = Literal["entra", "intune", "defender", "secure_score", "sharepoint_onedrive"]
+WorkloadSelection = Annotated[list[Workload], Field(min_length=1, max_length=5)]
+AuditProfile = Literal[
+    "entra",
+    "intune",
+    "defender",
+    "secure_score",
+    "comprehensive",
+    "sharepoint_onedrive",
+]
+BASELINE_WORKLOADS = ("entra", "intune", "defender", "secure_score")
+WORKLOAD_ENTITLEMENTS = {
+    "entra": "Entra provisioning and applicable P1/P2 or Governance features for licensed collectors.",
+    "intune": "An active Intune tenant and applicable service entitlement.",
+    "defender": "Onboarded Defender services and applicable Defender for Endpoint and Vulnerability Management entitlement.",
+    "secure_score": "Participating provisioned Microsoft security services.",
+    "sharepoint_onedrive": "Provisioned SharePoint Online and applicable SharePoint/OneDrive subscription. Endpoint access does not verify user licensing or effective enforcement.",
+}
 
 ROOTS = {
+    "sharepoint_onedrive": (Domain.SHAREPOINT_SETTINGS,),
     "entra": (
         Domain.SECURITY_DEFAULTS,
         Domain.CONDITIONAL_ACCESS,
@@ -101,18 +121,51 @@ DEPENDENCIES = {
 }
 
 
-def roots(profile: AuditProfile) -> tuple[Domain, ...]:
+def selected_workloads(profile=None, workloads=None):
+    if (profile is None) == (workloads is None):
+        raise ValueError("Provide either an audit profile or selected workloads")
+    if workloads is not None:
+        if not isinstance(workloads, list) or not 1 <= len(workloads) <= len(ROOTS):
+            raise ValueError("Invalid workload selection")
+        if any(
+            not isinstance(workload, str) or workload not in ROOTS
+            for workload in workloads
+        ):
+            raise ValueError("Unsupported workload")
+        return tuple(sorted(set(workloads)))
     if profile == "comprehensive":
-        return tuple(
-            dict.fromkeys(domain for group in ROOTS.values() for domain in group)
+        return BASELINE_WORKLOADS
+    if not isinstance(profile, str) or profile not in ROOTS:
+        raise ValueError("Unsupported audit profile")
+    return (profile,)
+
+
+def roots(profile: AuditProfile | None, workloads=None) -> tuple[Domain, ...]:
+    return tuple(
+        dict.fromkeys(
+            domain
+            for workload in selected_workloads(profile, workloads)
+            for domain in ROOTS[workload]
         )
-    return ROOTS[profile]
+    )
 
 
-def profile_domains(profile: AuditProfile) -> list[Domain]:
-    domains = list(roots(profile))
+def profile_domains(profile: AuditProfile | None, workloads=None) -> list[Domain]:
+    domains = list(roots(profile, workloads))
     for domain in domains:
         for dependency, _, _ in DEPENDENCIES.get(domain, ()):
             if dependency not in domains:
                 domains.append(dependency)
     return domains
+
+
+def availability_notes(profile=None, workloads=None):
+    return [
+        {
+            "workload": workload,
+            "entitlement": WORKLOAD_ENTITLEMENTS[workload],
+            "tenant_license_status": "unverified",
+            "service_availability": "validated_by_approved_readiness_probe_where_supported",
+        }
+        for workload in selected_workloads(profile, workloads)
+    ]

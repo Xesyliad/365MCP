@@ -47,7 +47,13 @@ from auditor.lease import AuditLease
 from auditor.orchestration import MAX_PAGES as PROFILE_MAX_PAGES
 from auditor.orchestration import AuditOrchestrator
 from auditor.planning import permission_manifest
-from auditor.profiles import AuditProfile, profile_domains
+from auditor.profiles import (
+    AuditProfile,
+    WorkloadSelection,
+    availability_notes,
+    profile_domains,
+    selected_workloads,
+)
 from auditor.provisioning import plan as catalogue_plan
 from auditor.references import (
     ObjectID,
@@ -393,6 +399,20 @@ def create_app(
             "access_mode": "interactive_session" if interactive else "legacy_tenant",
             "history_enabled": history is not None,
             "profile_orchestration_enabled": orchestrator is not None,
+            "selectable_audit_workloads": [
+                note["workload"]
+                for note in availability_notes(
+                    workloads=[
+                        "entra",
+                        "intune",
+                        "defender",
+                        "secure_score",
+                        "sharepoint_onedrive",
+                    ]
+                )
+            ]
+            if orchestrator is not None
+            else [],
             "audit_lifecycle": {
                 "tool": "manage_audit_session" if broker_key is not None else None,
                 "interactive_sign_in": "configured"
@@ -461,8 +481,7 @@ def create_app(
             "unimplemented_workloads": [
                 "Exchange Online",
                 "Purview",
-                "SharePoint",
-                "OneDrive",
+                "Defender for Office 365 policy configuration",
                 "Teams",
                 "Microsoft 365 tenant-wide settings",
             ],
@@ -478,6 +497,7 @@ def create_app(
                 "comprehensive_sspr_policy",
                 "runtime_authentication_use",
                 "definitive_conditional_access_enforcement",
+                "sharepoint_site_and_onedrive_user_overrides",
             ],
         }
 
@@ -766,6 +786,7 @@ def create_app(
             | None = None,
             session_id: UUID | None = None,
             audit_profile: AuditProfile | None = None,
+            workloads: WorkloadSelection | None = None,
         ) -> dict[str, JsonValue]:
             """Start or manage a Microsoft sign-in session. Identity verification alone grants no live audit access."""
             authorize(tenant_id)
@@ -778,12 +799,13 @@ def create_app(
                 url = f"{url}/{session_id}"
             if (action == "approve") != (domains is not None):
                 raise ValueError("Only approve accepts collector domains")
-            if audit_profile is not None and (
-                action != "start" or orchestrator is None
-            ):
-                raise ValueError(
-                    "An audit profile requires start and encrypted history"
-                )
+            profile_requested = audit_profile is not None or workloads is not None
+            if profile_requested:
+                if action != "start" or orchestrator is None:
+                    raise ValueError(
+                        "Workload approval requires start and encrypted history"
+                    )
+                selected_workloads(audit_profile, workloads)
             if (
                 action in {"cancel", "finish"}
                 and orchestrator
@@ -823,6 +845,8 @@ def create_app(
                             if domains is not None
                             else {"audit_profile": audit_profile}
                             if audit_profile
+                            else {"workloads": workloads}
+                            if workloads is not None
                             else None
                         ),
                     )
@@ -836,6 +860,7 @@ def create_app(
         session_id: UUID,
         action: Literal["start", "status", "resume", "cancel"],
         audit_profile: AuditProfile | None = None,
+        workloads: WorkloadSelection | None = None,
     ) -> dict[str, JsonValue]:
         """Run a profile with server-managed stages, retries, encrypted checkpoints and cleanup."""
         authorize(tenant_id)
@@ -843,13 +868,15 @@ def create_app(
             raise ValueError(
                 "Interactive profile orchestration requires encrypted history"
             )
-        if (action == "start") != (audit_profile is not None):
-            raise ValueError("Only start requires an audit profile")
+        if (action == "start") != (audit_profile is not None or workloads is not None):
+            raise ValueError(
+                "Only start requires an audit profile or workload selection"
+            )
         lease = leased_jobs(tenant_id, session_id).graph
         if action == "start":
             if leased_jobs(tenant_id, session_id).jobs:
                 raise ValueError("The session already owns an explicit audit job")
-            return await orchestrator.start(lease, audit_profile)
+            return await orchestrator.start(lease, audit_profile, workloads)
         return await orchestrator.status(
             lease, resume=action == "resume", cancel=action == "cancel"
         )
@@ -863,24 +890,35 @@ def create_app(
         domains: Annotated[list[Domain], Field(min_length=1, max_length=32)]
         | None = None,
         audit_profile: AuditProfile | None = None,
+        workloads: WorkloadSelection | None = None,
     ) -> dict[str, JsonValue]:
         """Resolve one read-only permission manifest for explicit collectors or a workload profile."""
         authorize(tenant_id)
-        if (domains is None) == (audit_profile is None):
-            raise ValueError("Provide domains or an audit profile")
-        if audit_profile:
-            domains = profile_domains(audit_profile)
+        if sum(value is not None for value in (domains, audit_profile, workloads)) != 1:
+            raise ValueError(
+                "Provide exactly one of domains, audit_profile or workloads"
+            )
+        scope = {}
+        if domains is None:
+            domains = profile_domains(audit_profile, workloads)
+            scope = {
+                "workloads": list(selected_workloads(audit_profile, workloads)),
+                "licensing_and_service_availability": availability_notes(
+                    audit_profile, workloads
+                ),
+            }
         if interactive:
             return {
                 "tenant_id": str(tenant_id),
                 "manifest_version": "2.0",
                 "audit_profile": audit_profile,
+                **scope,
                 "domains": domains,
                 "permissions": catalogue_plan(domains),
                 "approval_state": "planning_only",
                 "application_role_resolution": "performed_by_broker_before_writes",
             }
-        return await permission_manifest(graph, tenant_id, domains)
+        return (await permission_manifest(graph, tenant_id, domains)) | scope
 
     @mcp.tool()
     async def audit_history(

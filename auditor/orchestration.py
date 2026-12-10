@@ -12,7 +12,7 @@ import httpx
 
 from auditor.graph import Collection, CollectionInputError, ContinuationError, Cursor
 from auditor.lease import SessionError, TargetScopeError
-from auditor.profiles import DEPENDENCIES, profile_domains, roots
+from auditor.profiles import DEPENDENCIES, profile_domains, roots, selected_workloads
 from auditor.references import Kind, static_references
 from auditor.registry import REGISTRY, Domain, Provider
 
@@ -40,7 +40,7 @@ PRIMARY_DEPENDENCIES = {
 
 def scheduled_target(record, ready_at, now, previous_domain):
     queue, targets = record["queue"], record["targets"]
-    root_count = len(roots(record["profile"]))
+    root_count = record.get("root_count") or len(roots(record["profile"]))
     core_pending = any(index < root_count for index in queue)
 
     def priority(index):
@@ -141,7 +141,10 @@ def expand(record, result):
     }
     reserve = (
         MAX_CVE_DETAILS
-        if record.get("profile") in {"comprehensive", "defender"}
+        if (
+            record.get("profile") in {"comprehensive", "defender"}
+            or "defender" in record.get("workloads", [])
+        )
         and "known_cve_candidates" not in record.get("coverage", {})
         else 0
     )
@@ -346,11 +349,11 @@ class AuditOrchestrator:
             self.history.load, tenant, session, checkpoint=True
         )
 
-    async def start(self, lease, profile):
+    async def start(self, lease, profile, workloads=None):
         async with self.start_lock:
-            return await self.start_locked(lease, profile)
+            return await self.start_locked(lease, profile, workloads)
 
-    async def start_locked(self, lease, profile):
+    async def start_locked(self, lease, profile, workloads):
         tenant, session = lease.tenant, lease.session
         status = await lease.request()
         if (
@@ -358,7 +361,7 @@ class AuditOrchestrator:
             or status.get("session_id") != str(session)
             or status.get("live_audit_authorized") is not True
             or set(status.get("approved_domains") or [])
-            != set(profile_domains(profile))
+            != set(profile_domains(profile, workloads))
         ):
             raise ValueError("Session approval must exactly match the audit profile")
         existing = await asyncio.to_thread(
@@ -368,16 +371,19 @@ class AuditOrchestrator:
             raise ValueError("A profile audit already exists for this session")
         if self.active.locked() or self.tasks:
             raise ValueError("A profile audit is already running")
+        root_domains = roots(profile, workloads)
         record = {
             "version": 2,
-            "queue": list(range(len(roots(profile)))),
+            "root_count": len(root_domains),
+            "queue": list(range(len(root_domains))),
             "work": {},
             "coverage": {},
             "outcomes": {},
             "broker_application_id": status.get("broker_application_id"),
-            "profile": profile,
+            "profile": profile or "selected_workloads",
+            "workloads": list(selected_workloads(profile, workloads)),
             "state": "running",
-            "targets": [target(d) for d in roots(profile)],
+            "targets": [target(d) for d in root_domains],
             "index": 0,
             "target_pages": 0,
             "pages": [],
@@ -428,6 +434,7 @@ class AuditOrchestrator:
         return {
             "session_id": str(session),
             "profile": record["profile"],
+            "workloads": record.get("workloads"),
             "state": record["state"],
             "targets_completed": record["index"],
             "coverage": self.coverage(record),
@@ -485,6 +492,7 @@ class AuditOrchestrator:
             cleanup=record["cleanup"],
             coverage=self.coverage(record),
             profile=record["profile"],
+            workloads=record.get("workloads"),
             termination=record.get("termination"),
             broker_application_id=record.get("broker_application_id"),
             targets=record["targets"],

@@ -110,3 +110,12 @@ on compliance policies assigned to the same explicit group. The versioned MFA
 mapping links to ASD Essential Eight and Microsoft Entra guidance as supporting
 configuration evidence. It does not assign an Essential Eight maturity level.
 CIS control mappings remain pending a licensing and version review.
+
+## Phase 3 first workload
+
+`sharepoint.tenant_settings` captures tenant-configured external sharing and
+domain restrictions, invitation and resharing settings, legacy authentication,
+idle sign-out, site creation, OneDrive sync restrictions and deleted personal
+site retention. It exposes neither site overrides nor effective enforcement.
+The collector uses one Graph GET and the existing evidence model. See the
+[Phase 3 workload matrix](workload-design.md).
