@@ -63,6 +63,8 @@ class History:
             ],
             "profile": job.profile,
             "coverage": getattr(job, "coverage", None),
+            "termination": getattr(job, "termination", None),
+            "broker_application_id": getattr(job, "broker_application_id", None),
             "failures": job.failures,
             "pages": [
                 {

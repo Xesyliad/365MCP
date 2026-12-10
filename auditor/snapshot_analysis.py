@@ -66,6 +66,7 @@ def correlate_snapshot(snapshot):
     devices = defaultdict(dict)
     roles = defaultdict(dict)
     scopes = defaultdict(dict)
+    broker_principals = {}
     compliance = {}
     attachments = defaultdict(list)
 
@@ -145,6 +146,14 @@ def correlate_snapshot(snapshot):
             ):
                 owner = snapshot["targets"][target_index].get("parent_id")
                 attachments[target["groupId"]].append((owner, reference))
+        elif domain in {
+            Domain.SERVICE_PRINCIPALS,
+            Domain.RESOURCE_PRINCIPAL,
+            Domain.RESOURCE_BY_APP,
+        }:
+            broker_id = snapshot.get("broker_application_id")
+            if broker_id and values.get("appId") == broker_id:
+                broker_principals[row["object_id"]] = reference
         elif (
             domain == Domain.DELEGATED_GRANTS
             and values.get("consentType") == "AllPrincipals"
@@ -189,16 +198,30 @@ def correlate_snapshot(snapshot):
         "RoleManagement.ReadWrite.Directory",
         "AppRoleAssignment.ReadWrite.All",
     }
-    for grants in scopes.values():
+    for client, grants in scopes.items():
         for scope, reference in grants.items():
             if sensitive_scopes.intersection(scope.split()):
-                yield observation(
+                broker_reference = broker_principals.get(client)
+                finding = observation(
                     "APP-TENANT-WIDE-DELEGATED-ADMIN-GRANT@1",
-                    [reference],
+                    [reference, broker_reference] if broker_reference else [reference],
                     applicability="observed_all_principals_delegated_consent",
                     confidence="observed_grant",
                     limitation="This is evidence of a grant. Actual use and token issuance require separate telemetry.",
                 )
+                if broker_reference:
+                    finding["infrastructure"] = {
+                        "identity": "365MCP provisioning broker",
+                        "matched_by": "registered_application_id_and_grant_client_object_id",
+                        "observed_provisioning_scopes": sorted(
+                            set(scope.split())
+                            & {
+                                "Application.ReadWrite.All",
+                                "AppRoleAssignment.ReadWrite.All",
+                            }
+                        ),
+                    }
+                yield finding
     for group in attachments.values():
         categories = defaultdict(dict)
         for owner, assignment in group:

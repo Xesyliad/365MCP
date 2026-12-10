@@ -90,6 +90,14 @@ class Cursor:
     properties_incomplete: bool
 
 
+class CollectionInputError(ValueError):
+    """A collector target does not satisfy the registered route contract."""
+
+
+class ContinuationError(ValueError):
+    """A continuation is missing, expired, or scoped to a different target."""
+
+
 class GraphFailure(Exception):
     def __init__(
         self,
@@ -377,22 +385,22 @@ class Graph:
         path = collector.path
         needs_parent = "{parent}" in path or bool(collector.parent_filter)
         if needs_parent != (parent_id is not None):
-            raise ValueError(
+            raise CollectionInputError(
                 "This collector requires a parent ID"
                 if needs_parent
                 else "This collector takes no parent ID"
             )
         if parent_id is not None:
             if not re.fullmatch(IDENTIFIER, parent_id):
-                raise ValueError("Invalid parent ID")
+                raise CollectionInputError("Invalid parent ID")
             path = path.replace("{parent}", parent_id)
         if collector.parent_filter and correlation(parent_id) is None:
-            raise ValueError("This collector requires a parent UUID")
+            raise CollectionInputError("This collector requires a parent UUID")
         if collector.mode == "object":
             if not lookup or not valid_record_id(domain, lookup):
-                raise ValueError("This collector requires an object ID")
+                raise CollectionInputError("This collector requires an object ID")
             if collector.object_requires_uuid and correlation(lookup) is None:
-                raise ValueError("This collector requires an object UUID")
+                raise CollectionInputError("This collector requires an object UUID")
             path = path.replace("{object}", quote(lookup, safe=""))
         query = {}
         if collector.top:
@@ -416,12 +424,12 @@ class Graph:
                 or correlation(lookup) is None
                 or match_field not in collector.fields.split()
             ):
-                raise ValueError("Invalid directory reference")
+                raise CollectionInputError("Invalid directory reference")
             query["$filter"] = f"{match_field} eq '{lookup}'"
         if selected_fields and (
             summary or set(selected_fields) - set(collector.fields.split())
         ):
-            raise ValueError(
+            raise CollectionInputError(
                 "Selected fields must belong to the collector and use the default projection"
             )
         targeted_permissions = domain in (
@@ -523,8 +531,10 @@ class Graph:
                 else self.cursors.get(continuation)
             )
             if not cursor or cursor.scope != scope or cursor.expires < time.monotonic():
-                raise ValueError("Invalid or expired continuation")
+                raise ContinuationError("Invalid or expired continuation")
             url, offset = cursor.url, cursor.offset
+            if collector.recent_days and "$filter" in url.params:
+                query["$filter"] = url.params["$filter"]
             if collector.recent_days:
                 query["$filter"] = url.params["$filter"]
             ids.update(cursor.ids)
@@ -542,8 +552,12 @@ class Graph:
             async with asyncio.timeout(min(30, deadline_seconds)):
                 try:
                     token = await self.token_for_collection(collector.provider)
-                except Exception:  # noqa: BLE001 - never expose authentication diagnostics
-                    raise GraphFailure("token_unavailable") from None
+                except Exception as error:  # noqa: BLE001 - never expose authentication diagnostics
+                    failure = getattr(error, "broker_token_failure", None)
+                    raise GraphFailure(
+                        failure or "token_unavailable",
+                        retryable=failure == "broker_token_refresh_unavailable",
+                    ) from None
                 async with httpx.AsyncClient(
                     transport=self.transport,
                     trust_env=False,
@@ -570,7 +584,13 @@ class Graph:
                             max_bytes = (
                                 4 * 1024 * 1024
                                 if domain
-                                in (Domain.SERVICE_PRINCIPALS, Domain.APPLICATIONS)
+                                in (
+                                    Domain.SERVICE_PRINCIPALS,
+                                    Domain.APPLICATIONS,
+                                    Domain.RESOURCE_PRINCIPAL,
+                                    Domain.RESOURCE_BY_APP,
+                                    Domain.SECURE_SCORES,
+                                )
                                 else MAX_PAGE_BYTES
                             )
                             page, request_id = await self.page(client, url, max_bytes)
@@ -660,6 +680,10 @@ class Graph:
                                 if domain
                                 in (
                                     Domain.CATALOG_SETTING,
+                                    Domain.CATALOG_SETTINGS,
+                                    Domain.CATALOG_DEFINITION,
+                                    Domain.RESOURCE_PRINCIPAL,
+                                    Domain.RESOURCE_BY_APP,
                                     Domain.SECURE_SCORE_DETAIL,
                                     Domain.SECURE_SCORES,
                                 )
@@ -846,6 +870,8 @@ def retry_delay(value: str) -> float | None:
 def valid_record_id(domain: Domain, identifier: object) -> bool:
     if not isinstance(identifier, str):
         return False
+    if domain is Domain.CATALOG_DEFINITION:
+        return bool(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.=~-]{0,255}", identifier))
     if domain is Domain.VULNERABILITY_DETAIL:
         return bool(re.fullmatch(r"CVE-[0-9]{4}-[0-9]{4,19}", identifier))
     if domain is Domain.SOFTWARE:

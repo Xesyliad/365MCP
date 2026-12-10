@@ -2,14 +2,16 @@
 
 import asyncio
 import json
+import logging
 import re
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from types import SimpleNamespace
 
 import httpx
 
-from auditor.graph import Collection, Cursor
+from auditor.graph import Collection, CollectionInputError, ContinuationError, Cursor
+from auditor.lease import SessionError, TargetScopeError
 from auditor.profiles import DEPENDENCIES, profile_domains, roots
 from auditor.references import Kind, static_references
 from auditor.registry import REGISTRY, Domain, Provider
@@ -21,8 +23,42 @@ MAX_CVE_DETAILS = 300
 MAX_DEFINITIONS = 400
 MAX_EXPOSURE_PAGES = 200
 EVIDENCE_BYTES = 16 * 1024 * 1024
-AUDIT_SECONDS = 1200
+AUDIT_SECONDS = 1500
+LOG = logging.getLogger("uvicorn.error")
 TERMINAL = {"complete", "complete_with_limitations"}
+
+
+PRIMARY_DEPENDENCIES = {
+    Domain.CATALOG_SETTINGS,
+    Domain.CATALOG_ASSIGNMENTS,
+    Domain.CONFIG_ASSIGNMENTS,
+    Domain.COMPLIANCE_ASSIGNMENTS,
+    Domain.CONFIG_SETTING_STATUS,
+    Domain.COMPLIANCE_SETTING_STATUS,
+}
+
+
+def scheduled_target(record, ready_at, now, previous_domain):
+    queue, targets = record["queue"], record["targets"]
+    root_count = len(roots(record["profile"]))
+    core_pending = any(index < root_count for index in queue)
+
+    def priority(index):
+        domain = targets[index]["domain"]
+        return (
+            0 if index < root_count else 1 if domain in PRIMARY_DEPENDENCIES else 2,
+            domain == previous_domain,
+        )
+
+    return min(
+        (
+            index
+            for index in queue
+            if (not core_pending or index < root_count) and ready_at(index) <= now
+        ),
+        key=priority,
+        default=None,
+    )
 
 
 def target(domain, *, object_id=None, parent_id=None):
@@ -103,6 +139,12 @@ def expand(record, result):
         (item["domain"], item["object_id"], item["parent_id"])
         for item in record["targets"]
     }
+    reserve = (
+        MAX_CVE_DETAILS
+        if record.get("profile") in {"comprehensive", "defender"}
+        and "known_cve_candidates" not in record.get("coverage", {})
+        else 0
+    )
     caps = {
         Domain.CATALOG_DEFINITION: MAX_DEFINITIONS,
         Domain.LEGACY_MFA: 200,
@@ -152,9 +194,13 @@ def expand(record, result):
                 key = (domain, item["object_id"], item["parent_id"])
                 if key in seen:
                     continue
-                if len(record["targets"]) >= MAX_TARGETS or (
+                if len(record["targets"]) >= MAX_TARGETS - reserve or (
                     counts.get(domain, 0) >= caps.get(domain, 160)
                 ):
+                    counts_skipped = record.setdefault("coverage", {}).setdefault(
+                        "skipped_reference_occurrences", {}
+                    )
+                    counts_skipped[domain] = counts_skipped.get(domain, 0) + 1
                     marker = f"discovery_limit:{domain}"
                     if marker not in record["limitations"]:
                         record["limitations"].append(marker)
@@ -176,6 +222,13 @@ def dump_cursor(cursor):
 
 def projection(domain):
     # Keep long remediation text out of bulk profiles.
+    if domain is Domain.SERVICE_PRINCIPALS:
+        # Resolve large published permission catalogues on targeted resource requests.
+        return tuple(
+            field
+            for field in REGISTRY[domain].fields.split()
+            if field not in {"appRoles", "oauth2PermissionScopes"}
+        )
     if domain is Domain.SECURE_SCORE_PROFILES:
         return (
             "title",
@@ -225,6 +278,7 @@ class AuditOrchestrator:
         self.metadata_cache = OrderedDict()
 
     async def collect(self, lease, domain, item, cursor, deadline):
+        deadline_at = time.monotonic() + deadline
         ttl = {Domain.CATALOG_DEFINITION: 3600, Domain.VULNERABILITY_DETAIL: 900}.get(
             domain
         )
@@ -246,6 +300,32 @@ class AuditOrchestrator:
             continuation=cursor,
             deadline_seconds=deadline,
         )
+        if (
+            result.limitation == "page_size_limit"
+            and time.monotonic() < deadline_at
+            and cursor is None
+            and domain in (Domain.RESOURCE_PRINCIPAL, Domain.RESOURCE_BY_APP)
+        ):
+            original = result
+            result = await lease.collect(
+                lease.tenant,
+                domain,
+                1,
+                item["object_id"],
+                selected_fields=("displayName", "appId", "accountEnabled"),
+                deadline_seconds=max(0, deadline_at - time.monotonic()),
+            )
+            if result.status == "complete":
+                result = result.model_copy(
+                    update={
+                        "status": "partial",
+                        "limitation": "resource_catalogue_size_limit",
+                        "projected_properties_complete": False,
+                        "request_ids": list(
+                            dict.fromkeys(original.request_ids + result.request_ids)
+                        ),
+                    }
+                )
         if (
             ttl
             and result.status == "complete"
@@ -293,6 +373,8 @@ class AuditOrchestrator:
             "queue": list(range(len(roots(profile)))),
             "work": {},
             "coverage": {},
+            "outcomes": {},
+            "broker_application_id": status.get("broker_application_id"),
             "profile": profile,
             "state": "running",
             "targets": [target(d) for d in roots(profile)],
@@ -328,6 +410,7 @@ class AuditOrchestrator:
             else:
                 if record["state"] not in TERMINAL:
                     record["limitations"].append("audit_cancelled")
+                    record["termination"] = {"reason": "audit_cancelled"}
                     record["state"] = "complete_with_limitations"
                 await self.save(lease.tenant, lease.session, record)
                 self.tasks[lease.session] = asyncio.create_task(self.run(lease, record))
@@ -348,6 +431,7 @@ class AuditOrchestrator:
             "state": record["state"],
             "targets_completed": record["index"],
             "coverage": self.coverage(record),
+            "termination": record.get("termination"),
             "targets_discovered": len(record["targets"]),
             "evidence_pages": record.get("sealed_pages", len(record["pages"])),
             "failures_count": len(record["failures"]),
@@ -370,8 +454,22 @@ class AuditOrchestrator:
 
     @staticmethod
     def coverage(record):
+        outcomes = Counter(record.get("outcomes", {}).values())
+        by_domain = {}
+        for index, target_item in enumerate(record["targets"]):
+            counts = by_domain.setdefault(target_item["domain"], {})
+            outcome = record.get("outcomes", {}).get(str(index), "outstanding")
+            counts[outcome] = counts.get(outcome, 0) + 1
         return {
+            "targets_by_domain": by_domain,
             **record.get("coverage", {}),
+            "successful_targets": outcomes["complete"],
+            "truncated_targets": outcomes["truncated"],
+            "partial_targets": outcomes["partial"],
+            "failed_targets": outcomes["failed"],
+            "skipped_targets": outcomes["skipped"],
+            "undiscovered_targets": None,
+            "undiscovered_reason": "Dependent inventory may be incomplete. Skipped reference counts cover observed references only.",
             "discovered_targets": len(record["targets"]),
             "finished_targets": record["index"],
             "outstanding_targets": len(record["targets"]) - record["index"],
@@ -387,6 +485,8 @@ class AuditOrchestrator:
             cleanup=record["cleanup"],
             coverage=self.coverage(record),
             profile=record["profile"],
+            termination=record.get("termination"),
+            broker_application_id=record.get("broker_application_id"),
             targets=record["targets"],
             failures=record["failures"]
             + [{"limitation": failure} for failure in record["limitations"]],
@@ -448,18 +548,31 @@ class AuditOrchestrator:
                     )
                 await self.save(tenant, session, record)
                 provider_ready = {}
+                previous_domain = None
+                last_checkpoint = time.monotonic()
+                record.setdefault("outcomes", {})
                 while record["queue"] and record["state"] not in TERMINAL:
                     if session in self.stop_requested:
                         record["limitations"].append("audit_cancelled")
+                        record["termination"] = {"reason": "audit_cancelled"}
                         break
                     if time.time() >= record["deadline"]:
                         record["limitations"].append("audit_time_budget_exhausted")
+                        record["termination"] = {
+                            "reason": "audit_time_budget_exhausted"
+                        }
                         break
                     if (
                         len(record["pages"]) >= MAX_PAGES
                         or record["evidence_bytes"] >= EVIDENCE_BYTES
                     ):
-                        record["limitations"].append("audit_evidence_budget_exhausted")
+                        reason = (
+                            "audit_page_budget_exhausted"
+                            if len(record["pages"]) >= MAX_PAGES
+                            else "audit_evidence_budget_exhausted"
+                        )
+                        record["limitations"].append(reason)
+                        record["termination"] = {"reason": reason}
                         break
 
                     def ready_at(target_index):
@@ -472,14 +585,11 @@ class AuditOrchestrator:
                         )
 
                     now = time.time()
-                    target_index = next(
-                        (value for value in record["queue"] if ready_at(value) <= now),
-                        None,
+                    target_index = scheduled_target(
+                        record, ready_at, now, previous_domain
                     )
                     if target_index is None:
-                        await asyncio.sleep(
-                            min(1, max(0, min(map(ready_at, record["queue"])) - now))
-                        )
+                        await asyncio.sleep(0.25)
                         continue
                     record["queue"].remove(target_index)
                     work_key = str(target_index)
@@ -495,6 +605,7 @@ class AuditOrchestrator:
                     item = record["targets"][target_index]
                     domain = Domain(item["domain"])
                     provider = REGISTRY[domain].provider
+                    previous_domain = domain
                     target_count = len(record["targets"])
                     cursor = (
                         load_cursor(tenant, item, work["cursor"])
@@ -509,12 +620,77 @@ class AuditOrchestrator:
                             cursor,
                             min(30, max(1, record["deadline"] - time.time())),
                         )
-                    except ValueError:
-                        record["queue"].insert(0, target_index)
-                        record["limitations"].append(
-                            "live_session_or_collection_scope_unavailable"
+                    except SessionError as error:
+                        record["queue"].append(target_index)
+                        work["session_retries"] = work.get("session_retries", 0) + 1
+                        if error.retryable and work["session_retries"] <= 4:
+                            work["retry_at"] = (
+                                time.time() + 2 ** work["session_retries"]
+                            )
+                            provider_ready.update(
+                                dict.fromkeys(Provider, work["retry_at"])
+                            )
+                            await self.save(tenant, session, record)
+                            continue
+                        record["termination"] = {"reason": str(error), "domain": domain}
+                        record["limitations"].append(str(error))
+                        LOG.warning(
+                            "audit_collection_stopped session=%s domain=%s reason=%s",
+                            session,
+                            domain,
+                            error,
                         )
                         break
+                    except (
+                        TargetScopeError,
+                        CollectionInputError,
+                        ContinuationError,
+                    ) as error:
+                        reason = {
+                            TargetScopeError: "collector_outside_approved_scope",
+                            CollectionInputError: "invalid_collector_target",
+                            ContinuationError: "invalid_or_expired_continuation",
+                        }[type(error)]
+                        record["failures"].append(
+                            item | {"limitation": reason, "request_ids": []}
+                        )
+                        record["outcomes"][work_key] = (
+                            "skipped"
+                            if isinstance(error, TargetScopeError)
+                            else "failed"
+                        )
+                        record["work"].pop(work_key)
+                        record["index"] += 1
+                        await self.save(tenant, session, record)
+                        continue
+                    except ValueError:
+                        record["queue"].insert(0, target_index)
+                        record["termination"] = {
+                            "reason": "unexpected_collection_error",
+                            "domain": domain,
+                        }
+                        record["limitations"].append("unexpected_collection_error")
+                        LOG.warning(
+                            "audit_collection_stopped session=%s domain=%s reason=unexpected_collection_error",
+                            session,
+                            domain,
+                        )
+                        break
+                    record["session_status_retries"] = 0
+                    if result.limitation == "broker_token_access_denied":
+                        record["queue"].insert(0, target_index)
+                        record["termination"] = {
+                            "reason": result.limitation,
+                            "domain": domain,
+                        }
+                        record["limitations"].append(result.limitation)
+                        break
+                    if cursor is not None and result.upstream_http_status in {
+                        400,
+                        404,
+                        410,
+                    }:
+                        result.limitation = "provider_continuation_rejected"
                     if result.continuation:
                         checkpoint = lease.cursors.get(result.continuation)
                         work["cursor"] = dump_cursor(checkpoint) if checkpoint else None
@@ -532,11 +708,16 @@ class AuditOrchestrator:
                             record["limitations"].append(
                                 "audit_evidence_budget_exhausted"
                             )
+                            record["termination"] = {
+                                "reason": "audit_evidence_budget_exhausted",
+                                "domain": domain,
+                            }
                             record["queue"].insert(0, target_index)
                             break
                         record["pages"].append(page)
                         record["evidence_bytes"] += size
                         work["target_pages"] += 1
+                        work["records"] = work.get("records", 0) + len(result.evidence)
                         totals = (
                             record["coverage"]
                             .setdefault("records_by_domain", {})
@@ -603,14 +784,14 @@ class AuditOrchestrator:
                         cached_exploitability = {}
                         for (cached_tenant, cached_domain, cve), (
                             expires,
-                            result,
+                            cached_result,
                         ) in self.metadata_cache.items():
                             if (
                                 cached_tenant == tenant
                                 and cached_domain is Domain.VULNERABILITY_DETAIL
                                 and expires > time.monotonic()
                             ):
-                                values = result.evidence[0].configured
+                                values = cached_result.evidence[0].configured
                                 cached_exploitability[cve] = (
                                     2
                                     if values.get("exploitVerified") is True
@@ -618,9 +799,23 @@ class AuditOrchestrator:
                                 )
                         enqueue_cves(record, cached_exploitability)
                         record["queue"].extend(range(before, len(record["targets"])))
+                    record["outcomes"][work_key] = (
+                        "complete"
+                        if result.status == "complete" and not result.continuation
+                        else "truncated"
+                        if result.limitation == "projection_truncated"
+                        else "partial"
+                        if work.get("records") or result.status == "partial"
+                        else "failed"
+                    )
                     record["work"].pop(work_key)
                     record["index"] += 1
-                    await self.save(tenant, session, record)
+                    if (
+                        record["index"] % 4 == 0
+                        or time.monotonic() - last_checkpoint >= 4
+                    ):
+                        await self.save(tenant, session, record)
+                        last_checkpoint = time.monotonic()
                 if "exposure_ranks" in record:
                     record["coverage"]["known_cve_candidates"] = len(
                         record["exposure_ranks"]

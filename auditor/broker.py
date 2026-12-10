@@ -183,6 +183,7 @@ def create_broker(
             "state": session.status,
             "expires_in_seconds": max(0, int(session.expires - time.monotonic())),
             "scope": session.purpose,
+            "broker_application_id": str(registration.client_id),
             "live_audit_authorized": session.status == "ready"
             and session.client is not None
             and session.expires > time.monotonic(),

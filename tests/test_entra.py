@@ -381,7 +381,7 @@ def test_resume_after_throttle_retains_inventory_and_projection_completeness():
             )
         )
         return page(
-            [{"id": first_id, "appRoles": [{"id": str(n)} for n in range(101)]}],
+            [{"id": first_id, "appRoles": [{"id": str(n)} for n in range(1001)]}],
             f"https://graph.microsoft.com{REGISTRY[domain].path}?{query}",
         )
 

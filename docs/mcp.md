@@ -149,7 +149,7 @@ consolidates provider permissions across root collectors and dependent targets.
    the snapshot's limitations before drawing completeness conclusions.
 
 Profile audits run one at a time per auditor deployment and are bounded by the
-live lease and a 20-minute collection window. Checkpoints and sealed evidence
+live lease and a 25-minute collection window. Checkpoints and sealed evidence
 are encrypted.
 
 ## Production hardening
@@ -214,3 +214,26 @@ Cloudflare Ray ID if available. The auditor and broker record the route class,
 outcome, and applicable session and request IDs. The logs omit OAuth paths and
 query contents, headers containing credentials, launch tokens, and redirect
 destinations.
+
+The profile scheduler finishes core inventory pagination before dependent
+enrichment. Intune policy settings and assignments take priority over
+definition and ownership enrichment. The server allows up to 25 minutes
+within the remaining live lease, with the existing page and evidence caps.
+Continuations and retries checkpoint immediately. Completed targets are
+checkpointed in small batches, so an interrupted process may reread only
+recent uncommitted targets.
+
+Progress and new snapshot metadata include a structured termination reason
+and per-domain target outcomes. An invalid target, out-of-scope collector,
+or rejected continuation is recorded against the affected target. A terminal
+session failure stops the audit. Transient broker status and token refresh
+failures use bounded retries. Unknown undiscovered target counts remain null.
+Skipped reference occurrences count observed dependencies only.
+
+Enterprise application inventory projects identity, credential, and
+configuration fields. Published permission catalogues are read through
+targeted resource principal requests. An oversized catalogue can fall back
+to a restricted identity projection, marked as partial. A delegated grant
+finding can identify the broker by matching the registered application ID and
+client service principal object ID from retained evidence. The privileged grant
+remains a finding.

@@ -103,12 +103,12 @@ def test_lease_rejects_identity_only_cross_tenant_and_unapproved_collector(monke
     graph = AuditLease(TENANT, SESSION, "x")
 
     async def check():
-        with pytest.raises(ValueError, match="authorized session"):
+        with pytest.raises(ValueError, match="session_no_longer_authorized"):
             await graph.collect(TENANT, Domain.CONDITIONAL_ACCESS, 1, None)
         status["live_audit_authorized"] = True
-        with pytest.raises(ValueError, match="authorized session"):
+        with pytest.raises(ValueError, match="collector_outside_approved_scope"):
             await graph.collect(TENANT, Domain.APPLICATIONS, 1, None)
-        with pytest.raises(ValueError, match="tenant mismatch"):
+        with pytest.raises(ValueError, match="session_tenant_mismatch"):
             await graph.collect(ADMIN, Domain.CONDITIONAL_ACCESS, 1, None)
 
     asyncio.run(check())

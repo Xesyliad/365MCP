@@ -94,7 +94,10 @@ DEPENDENCIES = {
     ),
     Domain.ROLE_POLICIES: ((Domain.ROLE_POLICY_RULES, None, True),),
     Domain.APP_ROLE_GRANTS: ((Domain.RESOURCE_PRINCIPAL, "resourceId", False),),
-    Domain.DELEGATED_GRANTS: ((Domain.RESOURCE_PRINCIPAL, "resourceId", False),),
+    Domain.DELEGATED_GRANTS: (
+        (Domain.RESOURCE_PRINCIPAL, "resourceId", False),
+        (Domain.RESOURCE_PRINCIPAL, "clientId", False),
+    ),
 }
 
 

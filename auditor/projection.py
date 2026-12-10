@@ -164,7 +164,11 @@ def bounded(value, fields, truncated, redacted, path, control_limit):
                 truncated.add(key)
         return project(value, fields, truncated, redacted, path, control_limit)
     if isinstance(value, list):
-        limit = control_limit if key == "controlScores" else MAX_VALUES
+        limit = {
+            "controlScores": control_limit,
+            "appRoles": 1000,
+            "oauth2PermissionScopes": 1000,
+        }.get(key, MAX_VALUES)
         if len(value) > limit or any(
             isinstance(element, list) for element in value[:limit]
         ):

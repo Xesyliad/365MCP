@@ -111,7 +111,7 @@ def test_audit_resume_restores_scoped_cursor_and_expands_intune_definitions(tmp_
                         {
                             "id": "52",
                             "settingInstance": {
-                                "settingDefinitionId": "definition-one"
+                                "settingDefinitionId": "definition~one"
                             },
                         }
                     ]
@@ -120,11 +120,11 @@ def test_audit_resume_restores_scoped_cursor_and_expands_intune_definitions(tmp_
                 [{"id": str(n)} for n in range(51)],
                 f"https://graph.microsoft.com{path}?$skiptoken=page2",
             )
-        if path.endswith("/configurationSettings/definition-one"):
+        if path.endswith("/configurationSettings/definition~one"):
             return httpx.Response(
                 200,
                 stream=httpx.ByteStream(
-                    b'{"id":"definition-one","displayName":"Synthetic setting"}'
+                    b'{"id":"definition~one","displayName":"Synthetic setting"}'
                 ),
             )
         return page([])
@@ -173,7 +173,7 @@ def test_audit_resume_restores_scoped_cursor_and_expands_intune_definitions(tmp_
         assert sum(len(item["evidence"]) for item in intune) == 52
         assert requests.count("continued") == 2
         # Distinct referenced settings are only expanded when retained as evidence.
-        assert any(path.endswith("/definition-one") for path in requests)
+        assert any(path.endswith("/definition~one") for path in requests)
 
     asyncio.run(run())
 
@@ -270,3 +270,119 @@ def test_snapshot_correlations_preserve_evidence_and_do_not_infer_missing_device
     match = findings["DEVICE-IDENTITY-MATCH@1"]
     assert len(match["evidence_references"]) == 2
     assert match["confidence"] == "exact_observed_identifier"
+
+
+def test_scheduler_finishes_core_pagination_before_enrichment():
+    from auditor.orchestration import scheduled_target, target
+    from auditor.profiles import roots
+
+    targets = [target(d) for d in roots("intune")]
+    core = targets.index(target(Domain.CATALOG_POLICIES))
+    definition, settings = len(targets), len(targets) + 1
+    targets.extend([target(Domain.CATALOG_DEFINITION), target(Domain.CATALOG_SETTINGS)])
+    record = {
+        "profile": "intune",
+        "targets": targets,
+        "queue": [definition, settings, core],
+    }
+    assert scheduled_target(record, lambda n: 0, 1, None) == core
+    assert scheduled_target(record, lambda n: 2 if n == core else 0, 1, None) is None
+    record["queue"].remove(core)
+    assert scheduled_target(record, lambda n: 0, 1, None) == settings
+
+
+@pytest.mark.parametrize(
+    "failure, expected",
+    [
+        ("invalid_input", "invalid_collector_target"),
+        ("continuation", "invalid_or_expired_continuation"),
+        ("scope", "collector_outside_approved_scope"),
+    ],
+)
+def test_single_target_error_does_not_close_audit_before_remaining_targets(
+    tmp_path, failure, expected
+):
+    from auditor.graph import CollectionInputError, ContinuationError
+    from auditor.lease import TargetScopeError
+
+    history = History(tmp_path, b"x" * 32, 30)
+    orchestrator = AuditOrchestrator(history)
+    targets = []
+
+    class Lease(Graph):
+        tenant, session = TENANT, UUID(int=89)
+
+        async def collect(self, tenant, domain, *args, **kwargs):
+            targets.append(domain)
+            if domain is Domain.SECURE_SCORES:
+                errors = {
+                    "invalid_input": CollectionInputError,
+                    "continuation": ContinuationError,
+                    "scope": TargetScopeError,
+                }
+                raise errors[failure]("private diagnostic")
+            return await super().collect(tenant, domain, *args, **kwargs)
+
+        async def request(self, method="GET"):
+            if method == "DELETE":
+                sealed = history.load(TENANT, self.session)
+                assert sealed["failures"][0]["limitation"] == expected
+                assert targets == [Domain.SECURE_SCORES, Domain.SECURE_SCORE_PROFILES]
+                return {"cleanup": {"state": "cleaned"}, "live_audit_authorized": False}
+            return {
+                "tenant_id": str(TENANT),
+                "session_id": str(self.session),
+                "live_audit_authorized": True,
+                "approved_domains": profile_domains("secure_score"),
+                "expires_in_seconds": 600,
+            }
+
+    async def run():
+        lease = Lease(lambda: "graph", httpx.MockTransport(lambda _: page([])))
+        await orchestrator.start(lease, "secure_score")
+        await orchestrator.tasks[lease.session]
+        status = await orchestrator.status(lease)
+        assert status["coverage"]["successful_targets"] == 1
+        assert status["coverage"]["outstanding_targets"] == 0
+        assert status["termination"] is None
+        assert status["cleanup"]["state"] == "cleaned"
+
+    asyncio.run(run())
+
+
+def test_oversized_resource_catalogue_uses_bounded_identity_projection(tmp_path):
+    from auditor.orchestration import target
+
+    history = History(tmp_path, b"z" * 32, 30)
+    calls = []
+    principal = str(POLICY)
+
+    def handler(request):
+        calls.append(request.url.params["$select"])
+        if len(calls) == 1:
+            return httpx.Response(
+                200, stream=httpx.ByteStream(b" " * (4 * 1024 * 1024 + 1))
+            )
+        return httpx.Response(
+            200,
+            stream=httpx.ByteStream(
+                ('{"id":"' + principal + '","displayName":"Synthetic API"}').encode()
+            ),
+        )
+
+    graph = Graph(lambda: "graph", httpx.MockTransport(handler))
+    graph.tenant = TENANT
+    result = asyncio.run(
+        AuditOrchestrator(history).collect(
+            graph,
+            Domain.RESOURCE_PRINCIPAL,
+            target(Domain.RESOURCE_PRINCIPAL, object_id=principal),
+            None,
+            10,
+        )
+    )
+    assert calls == [calls[0], "id,displayName,appId,accountEnabled"]
+    assert "appRoles" in calls[0]
+    assert result.limitation == "resource_catalogue_size_limit"
+    assert result.status == "partial" and not result.projected_properties_complete
+    assert result.evidence[0].object_id == principal
