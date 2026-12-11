@@ -96,6 +96,7 @@ class Session:
     flow: dict | None = None
     purpose: str = "identity"
     operator: str | None = None
+    verified_identity: dict[str, str] | None = None
     permissions: list | None = None
     admin_token: str | None = None
     client: object | None = None
@@ -201,6 +202,11 @@ def create_broker(
             "expires_in_seconds": max(0, int(session.expires - time.monotonic())),
             "scope": session.purpose,
             "exchange_preflight": session.preflight,
+            **(
+                {"verified_identity": session.verified_identity}
+                if session.status == "identity_verified" and session.verified_identity
+                else {}
+            ),
             "broker_application_id": str(registration.client_id),
             "live_audit_authorized": session.status == "ready"
             and session.client is not None
@@ -666,6 +672,10 @@ def create_broker(
                 and bool(claims.get("oid"))
                 and (session.operator is None or claims.get("oid") == session.operator)
             )
+            if valid and session.purpose == "identity":
+                oid = claims["oid"]
+                if not isinstance(oid, str) or str(UUID(oid)) != oid:
+                    return None
             return (claims, response) if valid else None
 
         try:
@@ -845,6 +855,7 @@ def create_broker(
             claims, token_result = verified
             session.operator = claims["oid"]
             if session.purpose == "identity":
+                session.verified_identity = {"oid": claims["oid"], "tid": claims["tid"]}
                 session.status = "identity_verified"
             else:
                 token = token_result.get("access_token")

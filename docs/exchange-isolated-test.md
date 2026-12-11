@@ -155,3 +155,37 @@ commands are exposed through it.
    a browser-session or policy barrier. Neither state triggers another
    prompt or grants consent. Stop for explicit approval. Token success does
    not imply the operator holds the Exchange RBAC needed by discovery.
+
+## Independent operator RBAC review
+
+Start an identity-only `manage_audit_session` with the tenant and
+`action="start"`. Complete Microsoft sign-in and poll `action="status"`
+with the returned session ID. A verified session exposes
+`verified_identity.oid` and `verified_identity.tid` with
+`live_audit_authorized=false`.
+
+An existing authorized reviewer should match that tenant-local object ID to
+the user's current Entra record and UPN. Review active Entra roles that grant
+Exchange access, including roles activated through PIM or inherited through
+role-assignable groups. Historical principal lists cannot establish the
+identity or privileges of this session's operator.
+
+From an existing authorized Exchange Online PowerShell connection in the
+same tenant, run a read-only lookup for that UPN and inspect its enabled
+regular assignments and scopes:
+
+```powershell
+$assignments = Get-ManagementRoleAssignment -RoleAssignee $VerifiedUpn -Delegating $false
+$assignments | Format-List Role,RoleAssigneeName,RoleAssigneeType,AssignmentMethod,Enabled,*Scope*
+$assignments | Where-Object Enabled | Select-Object -ExpandProperty Role -Unique |
+    ForEach-Object { Get-ManagementRoleEntry "$_\*" | Select-Object Role,Name,Parameters }
+```
+
+The role-assignee lookup covers direct and indirect role group assignments.
+If inheritance or effective membership remains ambiguous, corroborate the
+specific role with `Get-ManagementRoleAssignment -Role <role>
+-GetEffectiveUsers -Delegating $false`. Record which discovery cmdlets
+and any write cmdlets the existing assignments allow, their parameters and
+their applicable scopes. Record unresolved evidence as unknown. Use the
+reviewer's existing Microsoft authentication for this review.
+[Find Exchange cmdlet permissions](https://learn.microsoft.com/en-us/powershell/exchange/find-exchange-cmdlet-permissions)

@@ -36,7 +36,9 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
                 "id_token_claims": {
                     "tid": str(issued_tenant),
                     "aud": str(REGISTRATION.client_id),
-                    "oid": "synthetic-subject",
+                    "oid": str(TENANT)
+                    if response["code"] != "invalid-oid"
+                    else "invalid",
                     "iss": f"https://login.microsoftonline.com/{issued_tenant}/v2.0",
                 },
                 "access_token": "must-stay-private",
@@ -55,7 +57,13 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
                 endpoint, headers={"Authorization": "Bearer false"}
             )
             assert denied.status_code == 401
+            assert (
+                await client.post(
+                    endpoint, json={"oid": str(OTHER), "tid": str(TENANT)}
+                )
+            ).status_code == 400
             started = (await client.post(endpoint)).json()
+            assert "verified_identity" not in started
             session_id = started["session_id"]
             status = f"{endpoint}/{session_id}"
             assert (
@@ -94,7 +102,12 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
             verified = await client.get(status)
             assert verified.json()["state"] == "identity_verified"
             assert verified.json()["live_audit_authorized"] is False
+            assert verified.json()["verified_identity"] == {
+                "oid": str(TENANT),
+                "tid": str(TENANT),
+            }
             assert "must-stay-private" not in verified.text
+            assert "genuine" not in verified.text
             second = (await client.post(endpoint)).json()
             await client.post(urlsplit(second["authorization_url"]).path)
             issued_tenant = OTHER
@@ -102,7 +115,15 @@ def test_broker_scope_browser_binding_replay_and_tenant_claims():
             assert (await client.get(f"{endpoint}/{second['session_id']}")).json()[
                 "state"
             ] == "failed"
-            assert (await client.delete(status)).json()["state"] == "cancelled"
+            invalid = (await client.post(endpoint)).json()
+            await client.post(urlsplit(invalid["authorization_url"]).path)
+            issued_tenant = TENANT
+            assert (await client.get(prefix + "invalid-oid")).status_code == 400
+            failed = (await client.get(f"{endpoint}/{invalid['session_id']}")).json()
+            assert "verified_identity" not in failed
+            cancelled = (await client.delete(status)).json()
+            assert cancelled["state"] == "cancelled"
+            assert "verified_identity" not in cancelled
 
     asyncio.run(run())
 
